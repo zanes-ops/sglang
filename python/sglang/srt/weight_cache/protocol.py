@@ -202,9 +202,10 @@ MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 # entries are the GPU storages of a load-diff snapshot; the response's
 # "manifest" carries its load_diff bytes, every storage's size and device,
 # and the CPU storages' bytes (sglang.srt.weight_cache.load_diff). 3: the
-# load_diff bytes are of format 2 (the objects that loading added: modules
-# and NamedTuples of listed classes, objects it moved).
-PROTOCOL_VERSION = 3
+# load_diff bytes are of format 3: format 2 (the objects that loading added:
+# modules and NamedTuples of listed classes, objects it moved) plus the expert
+# map the daemon placed its experts by; an engine dispatches by it, not by its own.
+PROTOCOL_VERSION = 4
 
 
 class ProtocolVersionError(RuntimeError):

@@ -168,6 +168,84 @@ def install(loader, response, model=Model):
         )
 
 
+class Packing:
+    """Stands in for a quantization method whose kernels re-lay ``weight`` out
+    in place (post_load_weight_packing), here in ``layout``."""
+
+    def __init__(self, layout):
+        self.layout = layout
+
+    def post_load_weight_packing(self, layer, param_name):
+        return self.layout if param_name == "weight" else None
+
+
+class PackedLayer(Layer):
+    layout = "tiles of 2"
+
+    def __init__(self):
+        super().__init__()
+        self.quant_method = Packing(self.layout)
+
+
+class OtherPackedLayer(PackedLayer):
+    layout = "tiles of 4"
+
+
+class PackedModel(nn.Module):
+    layer = PackedLayer
+
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = self.layer(), self.layer()
+        self.b.table = self.a.table
+
+
+class OtherPackedModel(PackedModel):
+    layer = OtherPackedLayer
+
+
+class TestPackings(CustomTestCase):
+    """The daemon sends how its kernels re-laid weights out; an engine that
+    would run other kernels on those bytes is refused before anything maps."""
+
+    def test_an_engine_with_the_daemons_packing_installs(self):
+        owner, daemon = daemon_with_snapshot(model=PackedModel)
+        response = fetch(daemon)
+        self.assertEqual(
+            response["manifest"]["packings"],
+            {"a.weight": "tiles of 2", "b.weight": "tiles of 2"},
+        )
+        loader = loader_for(daemon)
+        loader._check_response(response, ENGINE)
+        model = install(loader, response, model=PackedModel)
+        try:
+            torch.testing.assert_close(model.a.weight, owner.a.weight)
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(loader._transport_backend)
+
+    def test_an_engine_with_another_packing_is_refused_before_mapping(self):
+        _, daemon = daemon_with_snapshot(model=PackedModel)
+        response = fetch(daemon)
+        loader = loader_for(daemon)
+        loader._check_response(response, ENGINE)
+        with (
+            mock.patch.object(
+                loader._transport_backend,
+                "import_tensor",
+                side_effect=AssertionError("mapped a storage"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "re-laid out for other kernels"),
+        ):
+            install(loader, response, model=OtherPackedModel)
+
+    def test_a_response_without_packings_is_refused(self):
+        _, daemon = daemon_with_snapshot()
+        response = fetch(daemon)
+        del response["manifest"]["packings"]
+        with self.assertRaises(load_diff.SnapshotError):
+            loader_for(daemon)._check_response(response, ENGINE)
+
+
 class TestServeSnapshot(CustomTestCase):
     def test_engine_serves_what_the_daemon_loaded(self):
         owner, daemon = daemon_with_snapshot()
@@ -198,6 +276,7 @@ class TestServeSnapshot(CustomTestCase):
         load_diff_format.decode_manifest(manifest["load_diff"])
         self.assertEqual(set(manifest["storages"]), set(response["entries"]))
         self.assertEqual(manifest["host"], {})
+        self.assertEqual(manifest["packings"], {})
 
     def test_cpu_storages_travel_in_the_response(self):
         owner, daemon = daemon_with_snapshot(device=torch.device("cuda", 0))

@@ -2639,6 +2639,63 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class LiveUpdateReqInput(BaseReq, kw_only=True):
+    phase: Literal["check", "prepare", "commit", "rollback", "restart", "status"] = (
+        "check"
+    )
+    base_digest: str = ""
+    target_digest: str = ""
+    tx_id: str = ""
+    # Relative path inside the engine source tree -> new UTF-8 file text.
+    files: Dict[str, str] = {}
+    deleted_files: List[str] = []
+    when_busy: Literal["refuse", "retract", "keep"] = "refuse"
+    deadline_s: float = 120.0
+
+
+class LiveUpdateReqOutput(BaseReq, kw_only=True):
+    success: bool = False
+    phase: str = "check"
+    tx_id: str = ""
+    error_code: str = ""
+    tree_digest: str = ""
+    level: str = ""
+    process_action: str = ""
+    weight_action: str = ""
+    live_graph_action: str = ""
+    archive_graph_action: str = ""
+    plan: List[str] = []
+    status: Optional[Dict[str, Any]] = None
+    seconds: Dict[str, float] = {}
+    message: str = ""
+
+
+class LiveUpdateWorkerReqInput(BaseReq, kw_only=True):
+    tx_id: str = ""
+    step: str = "report_stages"
+    diff_payload: Optional[Dict[str, Any]] = None
+    files: Dict[str, str] = {}
+    kernel_builds_payload: Dict[str, Any] = {}
+    kernel_targets: List[str] = []
+    live_graph_action: str = "keep"
+    archive_graph_action: str = "keep"
+    stages_to_rerun: List[str] = []
+    when_busy: str = "refuse"
+    deadline_s: float = 120.0
+
+
+class LiveUpdateWorkerReqOutput(BaseReq, kw_only=True):
+    identity_payload: Optional[Dict[str, Any]] = None
+    tx_id: str = ""
+    step: str = "report_stages"
+    ok: bool = False
+    busy_refused: bool = False
+    weights_corrupted: bool = False
+    error: str = ""
+    report_payload: Optional[Dict[str, Any]] = None
+    active_kernels_payload: Dict[str, Any] = {}
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

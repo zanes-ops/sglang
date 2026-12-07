@@ -197,6 +197,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    LiveUpdateWorkerReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -817,6 +818,7 @@ class Scheduler(
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
+        self.maybe_init_live_update()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -2270,6 +2272,7 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
+                (LiveUpdateWorkerReqInput, self.handle_live_update_step),
                 (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
@@ -2893,6 +2896,10 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
+
+    def maybe_init_live_update(self) -> None:
+        """Initialize the rank-local live-update executor when --enable-live-update is set."""
+        self.live_update_executor = None
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
@@ -7746,6 +7753,11 @@ class Scheduler(
 
     def handle_pd_role_switch(self, recv_req: PdRoleSwitchReqInput):
         return role_switch.handle_pd_role_switch(self, recv_req)
+
+    def handle_live_update_step(self, recv_req: LiveUpdateWorkerReqInput):
+        from sglang.srt.live_update import handle_scheduler_live_update_step
+
+        return handle_scheduler_live_update_step(self.live_update_executor, recv_req)
 
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
         action = recv_req.action

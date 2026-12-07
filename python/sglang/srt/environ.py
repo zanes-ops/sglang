@@ -330,6 +330,9 @@ class Envs:
     # Record mode: append each newly observed (role, namespace) pair to this
     # file so the audit survives signal-killed workers.
     SGLANG_ROLE_NAMESPACES_OUT = EnvStr(None)
+    # Set by the launcher under --enable-live-update before re-executing from
+    # the engine source copy so spawned processes arm the stage recorder at import.
+    SGLANG_ENABLE_LIVE_UPDATE_RECORDER = EnvBool(False)
     IS_H200 = EnvBool(False)
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.

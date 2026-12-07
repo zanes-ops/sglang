@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import logging
+import math
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -52,6 +53,9 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqOutput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    LiveUpdateReqInput,
+    LiveUpdateReqOutput,
+    LiveUpdateWorkerReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -139,6 +143,7 @@ _COMMUNICATOR_SPECS = [
     ("check_weights", CheckWeightsReqOutput),
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
+    ("live_update_worker", LiveUpdateWorkerReqOutput),
     ("flush_cache", FlushCacheReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
@@ -207,6 +212,8 @@ class TokenizerControlMixin:
     profile, internal state, etc.) -- everything that talks to the scheduler via
     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
     """
+
+    live_update_coordinator: Optional[Any] = None
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
@@ -1014,6 +1021,61 @@ class TokenizerControlMixin:
             new_role=obj.new_role,
             safe_to_restore=safe_to_restore,
         )
+
+    def get_live_update_status(self: TokenizerManager) -> Dict[str, Any]:
+        from sglang.srt.live_update import LiveUpdateStatus
+
+        if self.live_update_coordinator is not None:
+            return msgspec_to_builtins(self.live_update_coordinator.status())
+        return msgspec_to_builtins(LiveUpdateStatus(enabled=True, ready=False))
+
+    async def live_update(
+        self: TokenizerManager,
+        obj: LiveUpdateReqInput,
+        request: Optional[fastapi.Request] = None,
+    ) -> LiveUpdateReqOutput:
+        self.auto_create_handle_loop()
+        if not math.isfinite(obj.deadline_s) or obj.deadline_s <= 0.0:
+            return LiveUpdateReqOutput(
+                success=False,
+                phase=obj.phase,
+                error_code="bad_request",
+                message=f"deadline_s must be a positive finite number, got {obj.deadline_s!r}",
+            )
+        if not get_exec().features.enable_live_update:
+            return LiveUpdateReqOutput(
+                success=False,
+                phase=obj.phase,
+                error_code="disabled",
+                message="--enable-live-update is not set on this server",
+            )
+        if self.live_update_coordinator is None:
+            return LiveUpdateReqOutput(
+                success=False,
+                phase=obj.phase,
+                error_code="not_implemented",
+                status=self.get_live_update_status(),
+                message="live update coordinator is not initialized on this server",
+            )
+        from sglang.srt.live_update import (
+            LiveUpdatePhase,
+            WhenBusyPolicy,
+            format_live_update_req_output,
+        )
+
+        encoded_files = {path: text.encode("utf-8") for path, text in obj.files.items()}
+        res = await asyncio.to_thread(
+            self.live_update_coordinator.execute,
+            phase=LiveUpdatePhase(obj.phase),
+            base_digest=obj.base_digest,
+            target_digest=obj.target_digest,
+            tx_id=obj.tx_id,
+            files=encoded_files,
+            deleted_files=obj.deleted_files,
+            when_busy=WhenBusyPolicy(obj.when_busy),
+            deadline_s=obj.deadline_s,
+        )
+        return format_live_update_req_output(res)
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()

@@ -555,25 +555,75 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                 refused_fns.append(qual)
                 continue
 
+            # Refuse functions carrying mutable default arguments (e.g. `cache={}` / `[]`)
+            # whose mutated default object would survive in-place `__code__` swap with stale state.
+            _mut_def_ctors = {"dict", "list", "set", "defaultdict", "OrderedDict"}
+            has_mutable_default = False
+            for d_expr in [*od.args.defaults, *od.args.kw_defaults]:
+                if d_expr is None:
+                    continue
+                if isinstance(d_expr, (ast.Dict, ast.List, ast.Set)):
+                    has_mutable_default = True
+                    break
+                if isinstance(d_expr, ast.Call):
+                    fn_n = d_expr.func.id if isinstance(d_expr.func, ast.Name) else (
+                        d_expr.func.attr if isinstance(d_expr.func, ast.Attribute) else ""
+                    )
+                    if fn_n in _mut_def_ctors:
+                        has_mutable_default = True
+                        break
+            if has_mutable_default:
+                refused.append(f"{qual}: mutable_default_state")
+                refused_fns.append(qual)
+                continue
+
             changed.append(qual)
 
     walk_scope(ot.body, nt.body, "")
 
-    # 15-line conservative dict-cache writer guard: if a changed/added function or its
-    # intra-file callee writes to a module-level `= {}` dict (excluding `*REGISTRY`)
-    # or `self.*cache*` attribute, refuse in-place swap (-> WARM_RESTART).
+    # Conservative module-container / cache writer guard: if a changed/added function or its
+    # intra-file callee mutates a module-level mutable container (dict/defaultdict/OrderedDict/
+    # Weak*Dict/set/list, excluding `*REGISTRY`) or `self.*cache*`, refuse in-place swap (-> WARM_RESTART).
     def _dict_cache_writers(tree: ast.Module) -> set[str]:
+        _mod_ctors = {
+            "dict",
+            "defaultdict",
+            "OrderedDict",
+            "WeakKeyDictionary",
+            "WeakValueDictionary",
+            "set",
+            "list",
+        }
         mod_dicts: set[str] = set()
         for st in tree.body:
             if isinstance(st, (ast.Assign, ast.AnnAssign)):
                 val = getattr(st, "value", None)
-                if isinstance(val, ast.Dict) and len(val.keys) == 0:
+                is_container = isinstance(val, (ast.Dict, ast.List, ast.Set))
+                if not is_container and isinstance(val, ast.Call):
+                    cn = val.func.id if isinstance(val.func, ast.Name) else (
+                        val.func.attr if isinstance(val.func, ast.Attribute) else ""
+                    )
+                    if cn in _mod_ctors:
+                        is_container = True
+                if is_container:
                     tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
                     for t in tgts:
                         if isinstance(t, ast.Name) and not t.id.endswith("REGISTRY"):
                             mod_dicts.add(t.id)
         writers: set[str] = set()
         callees: dict[str, set[str]] = defaultdict(set)
+
+        def _is_mod_or_self_cache(node: ast.AST) -> bool:
+            if isinstance(node, ast.Name) and node.id in mod_dicts:
+                return True
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and "cache" in node.attr.lower()
+            ):
+                return True
+            return False
 
         def _scan(stmts: list[ast.stmt], pfx: str = "") -> None:
             for s in stmts:
@@ -586,18 +636,15 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                         if isinstance(n, ast.Subscript) and isinstance(
                             n.ctx, (ast.Store, ast.Del)
                         ):
-                            if (
-                                isinstance(n.value, ast.Name)
-                                and n.value.id in mod_dicts
-                            ):
+                            base = n.value
+                            while isinstance(base, ast.Subscript):
+                                base = base.value
+                            if _is_mod_or_self_cache(base):
                                 writes = True
-                            elif (
-                                isinstance(n.value, ast.Attribute)
-                                and isinstance(n.value.value, ast.Name)
-                                and n.value.value.id == "self"
-                                and "cache" in n.value.attr.lower()
-                            ):
-                                writes = True
+                        elif isinstance(n, ast.AugAssign) and _is_mod_or_self_cache(
+                            n.target
+                        ):
+                            writes = True
                         elif (
                             isinstance(n, ast.Attribute)
                             and isinstance(n.ctx, (ast.Store, ast.Del))
@@ -610,18 +657,19 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                             n.func, ast.Attribute
                         ):
                             callees[q].add(n.func.attr)
-                            if n.func.attr in ("setdefault", "update"):
-                                if (
-                                    isinstance(n.func.value, ast.Name)
-                                    and n.func.value.id in mod_dicts
-                                ):
-                                    writes = True
-                                elif (
-                                    isinstance(n.func.value, ast.Attribute)
-                                    and isinstance(n.func.value.value, ast.Name)
-                                    and n.func.value.value.id == "self"
-                                    and "cache" in n.func.value.attr.lower()
-                                ):
+                            if n.func.attr in (
+                                "setdefault",
+                                "update",
+                                "add",
+                                "append",
+                                "extend",
+                                "pop",
+                                "clear",
+                            ):
+                                base = n.func.value
+                                while isinstance(base, ast.Subscript):
+                                    base = base.value
+                                if _is_mod_or_self_cache(base):
                                     writes = True
                         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
                             callees[q].add(n.func.id)

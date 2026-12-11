@@ -1577,10 +1577,48 @@ def plan(
             leaf = q.rsplit(".", 1)[-1]
             ext_callers = _transitive_ext_callers(q)
 
-            # Check startup / constructor callers
+            # Check startup / constructor callers (both intra-file AND cross-file `__init__` callers
+            # such as `Sub(Base).__init__` calling `super().setup()`!)
+            ext_init_caller = False
+            if (
+                t_idx is not None
+                and leaf not in ("__init__", "forward", "apply", "run", "get", "set", "items", "values", "keys")
+            ):
+                for cfile in ext_callers:
+                    if cfile == p:
+                        continue
+                    cfp = t_idx.root / cfile
+                    if not cfp.is_file():
+                        continue
+                    try:
+                        ct = ast.parse(cfp.read_text(encoding="utf-8", errors="ignore"))
+                    except SyntaxError:
+                        continue
+                    for cn in ast.walk(ct):
+                        if isinstance(cn, ast.FunctionDef) and cn.name == "__init__":
+                            for sub_n in ast.walk(cn):
+                                if isinstance(sub_n, ast.Call):
+                                    callee_n = (
+                                        sub_n.func.id
+                                        if isinstance(sub_n.func, ast.Name)
+                                        else (
+                                            sub_n.func.attr
+                                            if isinstance(sub_n.func, ast.Attribute)
+                                            else ""
+                                        )
+                                    )
+                                    if callee_n == leaf:
+                                        ext_init_caller = True
+                                        break
+                        if ext_init_caller:
+                            break
+                    if ext_init_caller:
+                        break
+
             if (
                 q in init_callees
                 or leaf in init_callees
+                or ext_init_caller
                 or obs.keys()
                 & {
                     Stage.BOOT,
@@ -1615,6 +1653,15 @@ def plan(
                 fn_plans.append(
                     FunctionPlan(function=fk, level=Level.FULL_RESTART, stages=obs)
                 )
+                continue
+
+            has_detok_consumer = any(
+                c.startswith(_DETOK_PREFIXES) for c in ext_callers
+            )
+            if has_detok_consumer:
+                flvl = Level.WEIGHT if touches_weight else Level.WARM_RESTART
+                level = _max_level(level, flvl)
+                fn_plans.append(FunctionPlan(function=fk, level=flvl, stages=obs))
                 continue
 
             # Strict observed-only live-update gate (v2 Final Consensus):

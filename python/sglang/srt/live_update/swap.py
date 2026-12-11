@@ -414,9 +414,17 @@ def verify(*, module: types.ModuleType, expected_src: str) -> None:
     for fn in live_fns:
         live_by_qual.setdefault(fn.__code__.co_qualname, []).append(fn)
 
+    required_top_fns = {
+        s.name
+        for s in exp_tree.body
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and s.name not in kernel_quals
+    }
     for qual in top_quals:
         fns = live_by_qual.get(qual, [])
         if not fns:
+            if qual in required_top_fns:
+                raise RuntimeError(f"Live function {qual} missing from module")
             continue
         exp_fps = {_code_fingerprint(c) for c in exp_codes.get(qual, ())}
         p_sp, k_sp = exp_specs.get(qual, ([], []))

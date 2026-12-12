@@ -104,8 +104,8 @@ def _classify_decorators(fn: ast.AST) -> tuple[str, str]:
     kernel_family = ""
     for dec in fn.decorator_list:
         dname = _decorator_name(dec)
-        if dname in ("triton.jit", "triton.autotune") or dname.endswith(
-            (".triton.jit", ".triton.autotune")
+        if f".{dname}".endswith(
+            (".triton.jit", ".triton.autotune", ".triton.heuristics")
         ):
             kernel_family = "triton.jit"
         elif "cute.kernel" in dname or "cute.jit" in dname:
@@ -479,6 +479,15 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                         and dk == "plain"
                         and not nds[0].decorator_list
                         and _has_forbidden_body_constructs(nds[0], nds[0]) is None
+                        and all(
+                            _is_immutable_literal(d)
+                            for d in nds[0].args.defaults
+                        )
+                        and all(
+                            _is_immutable_literal(d)
+                            for d in nds[0].args.kw_defaults
+                            if d is not None
+                        )
                     ):
                         added_raw.append(qual)
                         continue
@@ -514,12 +523,8 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                     refused_fns.append(qual)
                     continue
 
-                def _dec_head_sig(d: ast.expr) -> str:
-                    target = d.func if isinstance(d, ast.Call) else d
-                    return ast.unparse(target)
-
-                if [_dec_head_sig(d) for d in od.decorator_list] != [
-                    _dec_head_sig(d) for d in nd.decorator_list
+                if [_decorator_name(d) for d in od.decorator_list] != [
+                    _decorator_name(d) for d in nd.decorator_list
                 ]:
                     refused.append(f"{qual}: kernel_decorator_wrapper_changed")
                     refused_fns.append(qual)
@@ -555,35 +560,11 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                 refused_fns.append(qual)
                 continue
 
-            # Refuse functions carrying mutable default arguments (e.g. `cache={}` / `[]`)
-            # whose mutated default object would survive in-place `__code__` swap with stale state.
-            _mut_def_ctors = {"dict", "list", "set", "defaultdict", "OrderedDict"}
-            has_mutable_default = False
-            for d_expr in [*od.args.defaults, *od.args.kw_defaults]:
-                if d_expr is None:
-                    continue
-                if isinstance(d_expr, (ast.Dict, ast.List, ast.Set)):
-                    has_mutable_default = True
-                    break
-                if isinstance(d_expr, ast.Call):
-                    fn_n = d_expr.func.id if isinstance(d_expr.func, ast.Name) else (
-                        d_expr.func.attr if isinstance(d_expr.func, ast.Attribute) else ""
-                    )
-                    if fn_n in _mut_def_ctors:
-                        has_mutable_default = True
-                        break
-            if has_mutable_default:
-                refused.append(f"{qual}: mutable_default_state")
-                refused_fns.append(qual)
-                continue
-
             changed.append(qual)
 
     walk_scope(ot.body, nt.body, "")
 
-    # Conservative module-container / cache writer guard: if a changed/added function or its
-    # intra-file callee mutates a module-level mutable container (dict/defaultdict/OrderedDict/
-    # Weak*Dict/set/list, excluding `*REGISTRY`) or `self.*cache*`, refuse in-place swap (-> WARM_RESTART).
+    # Changing a cache writer or one of its callees can leave stale values.
     def _dict_cache_writers(tree: ast.Module) -> set[str]:
         _mod_ctors = {
             "dict",
@@ -594,36 +575,40 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
             "set",
             "list",
         }
-        mod_dicts: set[str] = set()
+        mutators = {"setdefault", "update", "add", "append", "extend", "pop", "clear"}
+
+        def _call_name(call: ast.Call) -> str:
+            if isinstance(call.func, ast.Name):
+                return call.func.id
+            return call.func.attr if isinstance(call.func, ast.Attribute) else ""
+
+        containers: set[str] = set()
         for st in tree.body:
-            if isinstance(st, (ast.Assign, ast.AnnAssign)):
-                val = getattr(st, "value", None)
-                is_container = isinstance(val, (ast.Dict, ast.List, ast.Set))
-                if not is_container and isinstance(val, ast.Call):
-                    cn = val.func.id if isinstance(val.func, ast.Name) else (
-                        val.func.attr if isinstance(val.func, ast.Attribute) else ""
-                    )
-                    if cn in _mod_ctors:
-                        is_container = True
-                if is_container:
-                    tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
-                    for t in tgts:
-                        if isinstance(t, ast.Name) and not t.id.endswith("REGISTRY"):
-                            mod_dicts.add(t.id)
+            if not isinstance(st, (ast.Assign, ast.AnnAssign)):
+                continue
+            val = st.value
+            if isinstance(val, (ast.Dict, ast.List, ast.Set)) or (
+                isinstance(val, ast.Call) and _call_name(val) in _mod_ctors
+            ):
+                targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+                for t in targets:
+                    if isinstance(t, ast.Name) and not t.id.endswith("REGISTRY"):
+                        containers.add(t.id)
+
         writers: set[str] = set()
         callees: dict[str, set[str]] = defaultdict(set)
 
-        def _is_mod_or_self_cache(node: ast.AST) -> bool:
-            if isinstance(node, ast.Name) and node.id in mod_dicts:
-                return True
-            if (
+        def _is_mod_or_self_cache(node: ast.expr) -> bool:
+            while isinstance(node, ast.Subscript):
+                node = node.value
+            if isinstance(node, ast.Name):
+                return node.id in containers
+            return (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
                 and node.value.id == "self"
                 and "cache" in node.attr.lower()
-            ):
-                return True
-            return False
+            )
 
         def _scan(stmts: list[ast.stmt], pfx: str = "") -> None:
             for s in stmts:
@@ -631,76 +616,43 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
                     _scan(s.body, f"{pfx}{s.name}.")
                 elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     q = f"{pfx}{s.name}"
-                    writes = False
                     for n in ast.walk(s):
-                        if isinstance(n, ast.Subscript) and isinstance(
-                            n.ctx, (ast.Store, ast.Del)
-                        ):
-                            base = n.value
-                            while isinstance(base, ast.Subscript):
-                                base = base.value
-                            if _is_mod_or_self_cache(base):
-                                writes = True
-                        elif isinstance(n, ast.AugAssign) and _is_mod_or_self_cache(
-                            n.target
-                        ):
-                            writes = True
+                        target = None
+                        if isinstance(n, ast.AugAssign):
+                            target = n.target
                         elif (
-                            isinstance(n, ast.Attribute)
+                            isinstance(n, (ast.Subscript, ast.Attribute))
                             and isinstance(n.ctx, (ast.Store, ast.Del))
-                            and isinstance(n.value, ast.Name)
-                            and n.value.id == "self"
-                            and "cache" in n.attr.lower()
                         ):
-                            writes = True
-                        elif isinstance(n, ast.Call) and isinstance(
-                            n.func, ast.Attribute
-                        ):
-                            callees[q].add(n.func.attr)
-                            if n.func.attr in (
-                                "setdefault",
-                                "update",
-                                "add",
-                                "append",
-                                "extend",
-                                "pop",
-                                "clear",
-                            ):
-                                base = n.func.value
-                                while isinstance(base, ast.Subscript):
-                                    base = base.value
-                                if _is_mod_or_self_cache(base):
-                                    writes = True
-                        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                            callees[q].add(n.func.id)
-                    if writes:
-                        writers.add(q)
+                            target = n
+                        elif isinstance(n, ast.Call):
+                            name = _call_name(n)
+                            if name:
+                                callees[q].add(name)
+                            if isinstance(n.func, ast.Attribute) and name in mutators:
+                                target = n.func.value
+                        if target is not None and _is_mod_or_self_cache(target):
+                            writers.add(q)
 
         _scan(tree.body)
-        extra: set[str] = set()
-        for wq in writers:
-            extra |= callees.get(wq, set())
-        return writers | extra
+        return writers | {name for q in writers for name in callees[q]}
 
     if changed or added_raw:
         cache_writers = _dict_cache_writers(ot) | _dict_cache_writers(nt)
-        if cache_writers:
-            kept_changed: list[str] = []
-            for q in changed:
+
+        def _without_cache_writers(names: list[str]) -> list[str]:
+            kept = []
+            for q in names:
                 if q in cache_writers or q.rsplit(".", 1)[-1] in cache_writers:
                     refused.append(f"{q}: writes_dict_cache")
                     refused_fns.append(q)
                 else:
-                    kept_changed.append(q)
-            changed = kept_changed
-            kept_added: list[str] = []
-            for h in added_raw:
-                if h in cache_writers or h.rsplit(".", 1)[-1] in cache_writers:
-                    refused.append(f"{h}: writes_dict_cache")
-                    refused_fns.append(h)
-                else:
-                    kept_added.append(h)
-            added_raw = kept_added
+                    kept.append(q)
+            return kept
+
+        if cache_writers:
+            changed = _without_cache_writers(changed)
+            added_raw = _without_cache_writers(added_raw)
 
     # Resolve users of added private helpers and changed imports
     track_names = set(added_raw) | set(changed_imp_names)

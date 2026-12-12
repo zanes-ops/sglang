@@ -5,11 +5,10 @@ while it is open is filed under it, however many calls lie in between, so the
 planner needs no call graph.
 
 Recording uses ``sys.monitoring`` (Python 3.12+): external libraries return
-``DISABLE`` on first hit, startup stages re-arm across transitions, and general
-monitoring disarms after controlled warmup via ``disarm()`` for 0% steady-state
-serving overhead (retaining the sealed ``StageRecord`` for ``snapshot()``, with
-``capture_scope()`` for explicit serving-time captures/rebuilds and optional
-continuous diagnostic mode).
+``DISABLE`` on first hit and startup stages re-arm across transitions.
+``finish_warmup()`` seals startup coverage. Explicit ``disarm()`` leaves a
+permanent gap in the record, even if monitoring resumes or ``capture_scope()``
+records a serving-time rebuild.
 
 This module imports nothing from sglang: a ``sitecustomize`` shim loads it by
 path and arms it before the engine is imported.
@@ -21,10 +20,14 @@ import atexit
 import concurrent.futures
 import contextlib
 import contextvars
+import dis
 import enum
 import os
 import sys
 import threading
+from collections import deque
+from functools import wraps
+from importlib.machinery import PathFinder
 from pathlib import Path
 from types import CodeType
 from typing import Any, Iterator, Optional, Sequence
@@ -103,6 +106,7 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     rank: int = 0
     generation: int = 0
     coverage_complete: bool = False
+    monitoring_gap: bool = False
     functions: dict[str, dict[Stage, tuple[str, ...]]] = {}
     registered: tuple[str, ...] = ()
     code_as_data: tuple[str, ...] = ()
@@ -223,6 +227,7 @@ class _RecorderState:
         self.armed_late = False
         self.active_captures = 0
         self.coverage_complete = False
+        self.monitoring_gap: bool = False
         self.role: Optional[ProcessRole] = None
         self.rank = int(os.environ.get("SGLANG_LIVE_UPDATE_RANK", "0") or "0")
         self.generation = int(os.environ.get("SGLANG_LIVE_UPDATE_GEN", "0") or "0")
@@ -235,6 +240,7 @@ class _RecorderState:
         self.code_as_data: set[str] = set()
         self.loaded_files: set[str] = set()
         self.loaded_kernels: set[str] = set()
+        self.triton_launches: set[tuple[int, Stage, tuple[Stage, ...]]] = set()
         self.stages_opened: set[Stage] = set()
         self.weight_manifest_version = ""
         self.graph_archive_digest = ""
@@ -276,6 +282,13 @@ class _RecorderState:
             self.tls.stack = st
             self.tls.fwd_depth = 0
         return st
+
+    def current_stage(self, stack: list[Stage], cap_stage: Optional[Stage]) -> Stage:
+        if cap_stage is not None:
+            return cap_stage
+        if stack[-1] == Stage.SERVE and getattr(self.tls, "fwd_depth", 0) > 0:
+            return Stage.FWD
+        return stack[-1]
 
     def infer_role(self) -> ProcessRole:
         if self.role is not None:
@@ -349,6 +362,7 @@ class _RecorderState:
                 rank=rank_val,
                 generation=self.generation,
                 coverage_complete=self.coverage_complete,
+                monitoring_gap=self.monitoring_gap,
                 functions=funcs_copy,
                 registered=tuple(sorted(self.registered)),
                 code_as_data=tuple(sorted(self.code_as_data)),
@@ -380,6 +394,129 @@ def _detect_pkg_root() -> str:
     # recorder.py lives at <pkg_root>/srt/live_update/recorder.py
     here = Path(__file__).resolve()
     return str(here.parents[2])
+
+
+def record_code_as_data(path: str) -> None:
+    """Remember a source path read as data for the next flush."""
+    state = _STATE
+    if state is not None:
+        norm = os.path.normpath(path).replace("\\", "/")
+        state.code_as_data.add(norm.removeprefix(state.pkg_root).lstrip("/"))
+
+
+def _record_symbol_stage(
+    state: _RecorderState, key: str, stack: list[Stage], cap_stage: Optional[Stage]
+) -> Stage:
+    cur_stage = state.current_stage(stack, cap_stage)
+    stages = state.functions.setdefault(key, {})
+    stages.setdefault(cur_stage, ())
+    # Preserve enclosing obligations (e.g. WEIGHTS around CONSTRUCT), never ambient BOOT.
+    if cap_stage is None and len(stack) > 1:
+        for stage in stack[:-1]:
+            if stage in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS):
+                stages.setdefault(stage, ())
+    return cur_stage
+
+
+def clear_triton_launch_cache() -> None:
+    """Clear the per-launch Triton provenance dedup cache after kernel hot-swap/rollback."""
+    state = _STATE
+    if state is not None:
+        state.triton_launches.clear()
+
+
+def _record_triton_launch(state: _RecorderState, jit: Any) -> None:
+    cap_stage = _CAPTURE_STAGE_VAR.get() if state.active_captures else None
+    if not state.general_armed and cap_stage is None:
+        return
+    stack = state.thread_stack()
+    enclosing = (
+        ()
+        if cap_stage is not None
+        else tuple(
+            s for s in stack[:-1] if s in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS)
+        )
+    )
+    code0 = getattr(getattr(jit, "fn", None), "__code__", None)
+    launch = (id(jit), id(code0), state.current_stage(stack, cap_stage), enclosing)
+    if launch in state.triton_launches:
+        return
+    state.triton_launches.add(launch)
+
+    # Device helpers compile into their caller without emitting PY_START.
+    queue = deque([(jit, 0)])
+    seen = {id(jit)}
+    while queue:
+        cur, depth = queue.popleft()
+        fn = getattr(cur, "fn", None)
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            continue
+        hit = state.classify_code(code)
+        if hit is False:
+            continue
+        key = hit[0]
+        _record_symbol_stage(state, key, stack, cap_stage)
+        state.loaded_kernels.add(key)
+        if depth < 3:
+            # Only follow actual global loads (`LOAD_GLOBAL`), never attribute
+            # accesses (`tl.sum`) or unrelated sibling kernels in module globals.
+            for ins in dis.get_instructions(code):
+                if ins.opname != "LOAD_GLOBAL":
+                    continue
+                helper = fn.__globals__.get(ins.argval)
+                if type(helper) is type(jit) and id(helper) not in seen:
+                    seen.add(id(helper))
+                    queue.append((helper, depth + 1))
+
+
+_TRITON_JIT = "triton.runtime.jit"
+
+
+class _TritonImportHook:
+    """Run once after Triton initializes its JIT, without importing it ourselves."""
+
+    @staticmethod
+    def find_spec(fullname, path, target=None):
+        if fullname != _TRITON_JIT:
+            return None
+        spec = PathFinder.find_spec(fullname, path, target)
+        if spec is None or spec.loader is None:
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def _exec_module(module):
+            exec_module(module)
+            install_triton_provenance_hook()
+
+        spec.loader.exec_module = _exec_module
+        return spec
+
+
+def install_triton_provenance_hook() -> None:
+    """Wrap JITFunction.run now or on first import, once per runtime."""
+    module = sys.modules.get(_TRITON_JIT)
+    if module is None:
+        if _TritonImportHook not in sys.meta_path:
+            sys.meta_path.insert(0, _TritonImportHook)
+        return
+    if _TritonImportHook in sys.meta_path:
+        sys.meta_path.remove(_TritonImportHook)
+
+    jit_cls = getattr(module, "JITFunction", None)
+    run = getattr(jit_cls, "run", None)
+    if run is None or getattr(run, "_sglang_provenance", False):
+        return
+
+    @wraps(run)
+    def _run(self, *args, **kwargs):
+        state = _STATE
+        if state is not None and (state.general_armed or state.active_captures > 0):
+            _record_triton_launch(state, self)
+        return run(self, *args, **kwargs)
+
+    _run._sglang_provenance = True
+    jit_cls.run = _run
 
 
 def _install_monitoring(state: _RecorderState) -> None:
@@ -439,37 +576,13 @@ def _install_monitoring(state: _RecorderState) -> None:
             # Unrelated task/thread running while general recording is disarmed!
             return None
 
-        st_map = state.functions.get(key)
-        if st_map is None:
-            st_map = {}
-            state.functions[key] = st_map
-
-        if cap_stage is not None:
-            cur_stage = cap_stage
-            if cur_stage not in st_map:
-                st_map[cur_stage] = ()
-        else:
-            # Record effective innermost stage PLUS enclosing high-obligation stages
-            # (e.g. `WEIGHTS` wrapping `CONSTRUCT` for RoPE `cos_sin_cache`), never letting
-            # outer ambient `BOOT` contaminate nested runtime/startup stages!
-            cur_stage = stack[-1]
-            if cur_stage == Stage.SERVE and getattr(state.tls, "fwd_depth", 0) > 0:
-                cur_stage = Stage.FWD
-            if cur_stage not in st_map:
-                st_map[cur_stage] = ()
-            if len(stack) > 1:
-                for anc_st in stack[:-1]:
-                    if (
-                        anc_st in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS)
-                        and anc_st not in st_map
-                    ):
-                        st_map[anc_st] = ()
-
+        cur_stage = _record_symbol_stage(state, key, stack, cap_stage)
         if keep_local or state.active_captures > 0:
             return None
         # Once serving has started, an ordinary in-package code object may suppress PY_START
         # only after BOTH `SERVE` and `FWD` have been observed (even if hit first from a fresh thread).
         if state.serving_started or cur_stage in (Stage.SERVE, Stage.FWD):
+            st_map = state.functions[key]
             if Stage.SERVE in st_map and Stage.FWD in st_map:
                 return mon.DISABLE
             return None
@@ -518,6 +631,7 @@ def arm(out_dir: str) -> None:
     """Start (or resume) recording this process; its record is kept up to date in ``out_dir``."""
     global _STATE
     _install_thread_stage_propagation()
+    install_triton_provenance_hook()
     if _STATE is not None:
         if _STATE.general_armed:
             return
@@ -570,6 +684,7 @@ def disarm() -> None:
         if state.general_armed and not state.coverage_complete:
             state.coverage_complete = _evaluate_coverage_complete(state)
         state.general_armed = False
+        state.monitoring_gap = True
         if state.active_captures <= 0 and state.tool_id is not None:
             tid = state.tool_id
             mon.set_events(tid, 0)

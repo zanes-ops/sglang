@@ -934,17 +934,32 @@ def plan(
             stale=tuple(stale_reasons),
         )
 
+    if changes:
+        for r in records:
+            if not getattr(r, "monitoring_gap", False):
+                continue
+            stale_reasons.append(f"monitoring_gap:{r.role.value}[{r.rank}]")
+            if r.role == ProcessRole.HTTP:
+                level = _max_level(level, Level.FULL_RESTART)
+            elif r.role == ProcessRole.WEIGHT_DAEMON:
+                reload_weights = True
+                invalidate_archive = True
+                level = _max_level(level, Level.WEIGHT)
+            elif r.role in (ProcessRole.RANK, ProcessRole.DETOKENIZER):
+                level = _max_level(level, Level.WARM_RESTART)
+
     loaded_http = {f for r in http_recs for f in r.loaded_files}
     loaded_detok = {f for r in detok_recs for f in r.loaded_files}
     loaded_rank = {f for r in rank_recs for f in r.loaded_files}
-    loaded_any = (
-        loaded_http
-        | loaded_detok
-        | loaded_rank
-        | {f for r in wd_recs for f in r.loaded_files}
-    )
     http_registered = {k for r in http_recs for k in r.registered}
     code_as_data_all = {k for r in records for k in r.code_as_data}
+    code_as_data_files = {c.split("::", 1)[0] for c in code_as_data_all}
+    http_code_as_data_files = {
+        c.split("::", 1)[0] for r in http_recs for c in r.code_as_data
+    }
+    wd_code_as_data_files = {
+        c.split("::", 1)[0] for r in wd_recs for c in r.code_as_data
+    }
 
     t_idx = _get_tree_index(source_tree)
 
@@ -1132,6 +1147,13 @@ def plan(
             else:
                 refused_reasons.append(f"{p}: unowned_non_python_asset")
                 level = _max_level(level, Level.WARM_RESTART)
+            if p in wd_code_as_data_files and ch.old != ch.new:
+                reload_weights = True
+                invalidate_archive = True
+                level = _max_level(level, Level.WEIGHT)
+            if p in http_code_as_data_files and ch.old != ch.new:
+                refused_reasons.append(f"{p}: code_as_data_changed")
+                level = _max_level(level, Level.FULL_RESTART)
             continue
 
         # OpenAPI route docstrings in srt/entrypoints/ are live HTTP metadata!
@@ -1141,9 +1163,24 @@ def plan(
 
         fdiff: FileDiff = diff_source(ch.old, ch.new)
 
+        # Source consumed as data can change even when the AST is identical;
+        # record the floor without short-circuiting stronger HTTP/weight obligations!
+        is_cad_changed = p in code_as_data_files and ch.old != ch.new
+        if is_cad_changed:
+            if p in wd_code_as_data_files:
+                reload_weights = True
+                invalidate_archive = True
+                level = _max_level(level, Level.WEIGHT)
+            if p in http_code_as_data_files:
+                level = _max_level(level, Level.FULL_RESTART)
+            else:
+                level = _max_level(level, Level.WARM_RESTART)
+            refused_reasons.append(f"{p}: code_as_data_changed")
+
         # Pure comment / docstring / formatting no-op (existing files only)!
         if (
             ch.old is not None
+            and not is_cad_changed
             and not fdiff.changed
             and not fdiff.added
             and not fdiff.imports
@@ -1376,10 +1413,8 @@ def plan(
                 refused_reasons.extend(f"{p}::{r}" for r in fdiff.refused)
             continue
 
-        # Handle Python kernel definitions (@triton.jit, @cute.kernel, etc.):
-        # Require a supported adapter AND actual observed forward/graph launcher evidence
-        # specifically linked to ``kqual`` (via intra-file callers or importing callers),
-        # and NO weight-production path, before permitting MODEL_FORWARD.
+        # Triton's JITFunction.run hook records kernels and reachable JIT helpers.
+        # A same-file launcher can also prove forward use. Weight use takes priority.
         file_has_wt_obs = any(
             fk.startswith(f"{p}::")
             and fk != f"{p}::<module>"
@@ -1390,8 +1425,14 @@ def plan(
         )
         for kqual, kfam in fdiff.kernel_functions:
             fams = _matching_kernel_families(p, kernels, family=kfam)
+            k_rank_obs = _observed_stages(rank_recs, p, kqual)
+            k_wt_obs = (
+                Stage.WEIGHTS in _observed_stages(wd_recs, p, kqual)
+                or Stage.WEIGHTS in k_rank_obs
+            )
             is_wt_kern = (
-                touches_weight
+                k_wt_obs
+                or touches_weight
                 or file_has_wt_obs
                 or p.startswith(_WEIGHT_PRODUCER_PREFIXES)
                 or p.startswith(_QUANT_PREFIX)
@@ -1402,116 +1443,28 @@ def plan(
                 level = _max_level(level, Level.WEIGHT)
                 refused_reasons.append(f"{p}::{kqual}: weight_producing_kernel")
                 continue
-            intra_launchers = _expand_intra_file_ancestors(kqual, intra_rev)
+
+            fwd_stages = {Stage.FWD, Stage.GRAPHS, Stage.BACKENDS}
+            k_fwd_obs = bool(k_rank_obs.keys() & fwd_stages)
+            intra_ancs = _expand_intra_file_ancestors(kqual, intra_rev)
             local_launcher_has_fwd_obs = any(
-                bool(
-                    _observed_stages(rank_recs, p, anc).keys()
-                    & {Stage.FWD, Stage.GRAPHS, Stage.BACKENDS}
-                )
-                for anc in intra_launchers
+                _observed_stages(rank_recs, p, anc).keys() & fwd_stages
+                for anc in intra_ancs
             )
-            ext_callers = _transitive_ext_callers(kqual)
-            ext_callers.discard(p)
-            # Only count external forward observations on functions that actually reference
-            # ``kqual`` (or an intra-file ancestor of ``kqual``), never unrelated functions in that file!
-            target_syms = {a.rsplit(".", 1)[-1] for a in intra_launchers}
-            caller_has_fwd_obs = False
-            if t_idx is not None and ext_callers:
-                for c in ext_callers:
-                    obs_c_quals = [
-                        fk.split("::", 1)[1]
-                        for r in rank_recs
-                        for fk, smap in r.functions.items()
-                        if fk.startswith(f"{c}::")
-                        and bool(
-                            smap.keys() & {Stage.FWD, Stage.GRAPHS, Stage.BACKENDS}
-                        )
-                    ]
-                    if not obs_c_quals:
-                        continue
-                    c_fp = t_idx.root / c
-                    if not c_fp.is_file():
-                        continue
-                    # Resolve actual imported local aliases of `p` / `target_syms` inside `c`!
-                    c_src = c_fp.read_text(encoding="utf-8", errors="ignore")
-                    try:
-                        c_tree = ast.parse(c_src)
-                    except SyntaxError:
-                        continue
-                    c_rev = _build_intra_file_reverse_callers(c_src)
-                    p_mod = _module_dotted(p)
-                    p_leaf = p_mod.rsplit(".", 1)[-1]
-                    bound_fn_aliases: set[str] = set()
-                    bound_mod_aliases: set[str] = set()
-                    for imp_n in ast.walk(c_tree):
-                        if isinstance(imp_n, ast.ImportFrom):
-                            resolved = _resolve_import_from(
-                                c, imp_n.level, imp_n.module
-                            )
-                            if resolved == p_mod:
-                                for al in imp_n.names:
-                                    if al.name == "*":
-                                        bound_fn_aliases |= target_syms
-                                    elif al.name in target_syms:
-                                        bound_fn_aliases.add(al.asname or al.name)
-                            elif resolved and p_mod.startswith(resolved + "."):
-                                for al in imp_n.names:
-                                    if al.name == p_leaf:
-                                        bound_mod_aliases.add(al.asname or al.name)
-                        elif isinstance(imp_n, ast.Import):
-                            for al in imp_n.names:
-                                if al.name == f"sglang.{p_mod}" or al.name == p_mod:
-                                    bound_mod_aliases.add(
-                                        al.asname or al.name.rsplit(".", 1)[-1]
-                                    )
-                    if not bound_fn_aliases and not bound_mod_aliases:
-                        continue
-                    c_defs: dict[str, ast.AST] = {}
-
-                    def _c_collect(stmts: list[ast.stmt], cpfx: str = "") -> None:
-                        for st_c in stmts:
-                            if isinstance(st_c, ast.ClassDef):
-                                _c_collect(st_c.body, f"{cpfx}{st_c.name}.")
-                            elif isinstance(
-                                st_c, (ast.FunctionDef, ast.AsyncFunctionDef)
-                            ):
-                                c_defs[f"{cpfx}{st_c.name}"] = st_c
-
-                    _c_collect(c_tree.body)
-                    direct_ref_fns = {
-                        cq
-                        for cq, cnode in c_defs.items()
-                        if any(
-                            (isinstance(nd, ast.Name) and nd.id in bound_fn_aliases)
-                            or (
-                                isinstance(nd, ast.Attribute)
-                                and isinstance(nd.value, ast.Name)
-                                and nd.value.id in bound_mod_aliases
-                                and nd.attr in target_syms
-                            )
-                            for nd in ast.walk(cnode)
-                        )
-                    }
-                    reaching_fns: set[str] = set()
-                    for dfn in direct_ref_fns:
-                        reaching_fns |= _expand_intra_file_ancestors(dfn, c_rev)
-                    if any(oq in reaching_fns for oq in obs_c_quals):
-                        caller_has_fwd_obs = True
-                        break
-            if (
-                fams
-                and t_idx is not None
-                and bool(rank_recs)
-                and (local_launcher_has_fwd_obs or caller_has_fwd_obs)
-            ):
+            if fams and (k_fwd_obs or local_launcher_has_fwd_obs):
                 kernel_paths_set.add(p)
                 for fm in fams:
                     kernel_families_set.add((p, fm))
                 invalidate_archive = True
+                if Stage.BACKENDS in k_rank_obs or any(
+                    Stage.BACKENDS in _observed_stages(rank_recs, p, anc)
+                    for anc in intra_ancs
+                ):
+                    rerun_set.add(Stage.BACKENDS)
                 rerun_set.add(Stage.GRAPHS)
                 if any(
-                    c.startswith(("srt/managers/", "srt/speculative/"))
-                    for c in ext_callers
+                    c != p and c.startswith(("srt/managers/", "srt/speculative/"))
+                    for c in _transitive_ext_callers(kqual)
                 ):
                     reenter_loop = True
                 level = _max_level(level, Level.MODEL_FORWARD)
@@ -1574,51 +1527,11 @@ def plan(
                         for co in caller_obs_list:
                             merged_obs.update(co)
                         obs = merged_obs
+
             leaf = q.rsplit(".", 1)[-1]
-            ext_callers = _transitive_ext_callers(q)
-
-            # Check startup / constructor callers (both intra-file AND cross-file `__init__` callers
-            # such as `Sub(Base).__init__` calling `super().setup()`!)
-            ext_init_caller = False
-            if (
-                t_idx is not None
-                and leaf not in ("__init__", "forward", "apply", "run", "get", "set", "items", "values", "keys")
-            ):
-                for cfile in ext_callers:
-                    if cfile == p:
-                        continue
-                    cfp = t_idx.root / cfile
-                    if not cfp.is_file():
-                        continue
-                    try:
-                        ct = ast.parse(cfp.read_text(encoding="utf-8", errors="ignore"))
-                    except SyntaxError:
-                        continue
-                    for cn in ast.walk(ct):
-                        if isinstance(cn, ast.FunctionDef) and cn.name == "__init__":
-                            for sub_n in ast.walk(cn):
-                                if isinstance(sub_n, ast.Call):
-                                    callee_n = (
-                                        sub_n.func.id
-                                        if isinstance(sub_n.func, ast.Name)
-                                        else (
-                                            sub_n.func.attr
-                                            if isinstance(sub_n.func, ast.Attribute)
-                                            else ""
-                                        )
-                                    )
-                                    if callee_n == leaf:
-                                        ext_init_caller = True
-                                        break
-                        if ext_init_caller:
-                            break
-                    if ext_init_caller:
-                        break
-
             if (
                 q in init_callees
                 or leaf in init_callees
-                or ext_init_caller
                 or obs.keys()
                 & {
                     Stage.BOOT,
@@ -1634,6 +1547,7 @@ def plan(
                 fn_plans.append(FunctionPlan(function=fk, level=flvl, stages=obs))
                 continue
 
+            ext_callers = _transitive_ext_callers(q)
             has_sched_consumer = Stage.SERVE in obs or any(
                 c.startswith(
                     (

@@ -1921,6 +1921,8 @@ class LiveUpdateManager:
                 "plan requires full restart; restart the server externally", plan=p
             )
 
+        prev_tainted = self._weights_tainted
+        prev_state = self._state
         reload_w = (
             force_reload_weights
             or p.level == Level.WEIGHT
@@ -1955,6 +1957,16 @@ class LiveUpdateManager:
                 deadline_s=budget.remaining(),
             )
         except Exception as exc:
+            if getattr(exc, "preflight_only", False) and self._restore_tree_snapshot(
+                self._last_good_digest
+            ):
+                self._weights_tainted = prev_tainted
+                self._publish_state(prev_state)
+                return self._fail(
+                    f"warm restart rejected before teardown: {exc}",
+                    plan=p,
+                    seconds={"restart": budget.elapsed()},
+                )
             return self._recover_to_last_good(
                 tx_id="restart",
                 plan=p,

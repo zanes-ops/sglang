@@ -123,23 +123,45 @@ def _classify_decorators(fn: ast.AST) -> tuple[str, str]:
     return "plain", ""
 
 
+def _ann_dump(expr: Optional[ast.AST]) -> str:
+    return ast.dump(expr) if expr is not None else ""
+
+
 def _compatible_signature(old_fn: ast.AST, new_fn: ast.AST) -> bool:
     oa, na = old_fn.args, new_fn.args
+    if _ann_dump(old_fn.returns) != _ann_dump(new_fn.returns):
+        return False
     if [x.arg for x in oa.posonlyargs] != [x.arg for x in na.posonlyargs]:
+        return False
+    if [_ann_dump(x.annotation) for x in oa.posonlyargs] != [
+        _ann_dump(x.annotation) for x in na.posonlyargs
+    ]:
         return False
     if (oa.vararg is None) != (na.vararg is None) or (oa.kwarg is None) != (
         na.kwarg is None
     ):
         return False
-    if oa.vararg and oa.vararg.arg != na.vararg.arg:
+    if oa.vararg and (
+        oa.vararg.arg != na.vararg.arg
+        or _ann_dump(oa.vararg.annotation) != _ann_dump(na.vararg.annotation)
+    ):
         return False
-    if oa.kwarg and oa.kwarg.arg != na.kwarg.arg:
+    if oa.kwarg and (
+        oa.kwarg.arg != na.kwarg.arg
+        or _ann_dump(oa.kwarg.annotation) != _ann_dump(na.kwarg.annotation)
+    ):
         return False
 
     o_names = [a.arg for a in oa.args]
     n_names = [a.arg for a in na.args]
     if len(n_names) < len(o_names) or n_names[: len(o_names)] != o_names:
         return False
+    for o_arg, n_arg in zip(oa.args, na.args):
+        if _ann_dump(o_arg.annotation) != _ann_dump(n_arg.annotation):
+            return False
+    for n_arg in na.args[len(oa.args) :]:
+        if n_arg.annotation is not None:
+            return False
 
     o_all_pos = [a.arg for a in oa.posonlyargs] + o_names
     n_all_pos = [a.arg for a in na.posonlyargs] + n_names
@@ -173,9 +195,13 @@ def _compatible_signature(old_fn: ast.AST, new_fn: ast.AST) -> bool:
     n_kw_names = [a.arg for a in na.kwonlyargs]
     o_kw = dict(zip(o_kw_names, oa.kw_defaults))
     n_kw = dict(zip(n_kw_names, na.kw_defaults))
+    o_kw_ann = {a.arg: _ann_dump(a.annotation) for a in oa.kwonlyargs}
+    n_kw_ann = {a.arg: _ann_dump(a.annotation) for a in na.kwonlyargs}
     if not set(o_kw).issubset(set(n_kw)):
         return False
     for k, od in o_kw.items():
+        if o_kw_ann[k] != n_kw_ann[k]:
+            return False
         nd = n_kw[k]
         if (od is None) != (nd is None):
             return False
@@ -184,7 +210,7 @@ def _compatible_signature(old_fn: ast.AST, new_fn: ast.AST) -> bool:
                 return False
     for k in set(n_kw) - set(o_kw):
         # Required kwonly parameter has kw_default == None -> MUST refuse!
-        if not _is_immutable_literal(n_kw[k]):
+        if n_kw_ann[k] or not _is_immutable_literal(n_kw[k]):
             return False
 
     return True
@@ -220,40 +246,174 @@ def _has_forbidden_body_constructs(old_fn: ast.AST, new_fn: ast.AST) -> Optional
     return None
 
 
+def _stmt_import_bindings(
+    s: ast.stmt,
+) -> list[tuple[str, str, Optional[str], tuple[str, ...]]]:
+    """Yield ``(bound_name, module, imported_name, canonical_key)`` per binding."""
+    out: list[tuple[str, str, Optional[str], tuple[str, ...]]] = []
+    if isinstance(s, ast.Import):
+        for alias in s.names:
+            bound = alias.asname or alias.name.split(".", 1)[0]
+            imp_attr = (
+                "__submodule__"
+                if (alias.asname is None and "." in alias.name)
+                else None
+            )
+            kind = "import_sub" if imp_attr else "import"
+            out.append((bound, alias.name, imp_attr, (kind, alias.name, bound)))
+    elif isinstance(s, ast.ImportFrom) and s.level == 0 and s.module:
+        for alias in s.names:
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            out.append(
+                (bound, s.module, alias.name, ("from", s.module, alias.name, bound))
+            )
+    return out
+
+
 def _collect_top_imports(
     body: list[ast.stmt],
-) -> tuple[dict[str, tuple[str, Optional[str], str]], list[str]]:
-    """Return (bound_name -> (module, imported_name, dump), bad_relative_or_star_reasons)."""
-    imp_map: dict[str, tuple[str, Optional[str], str]] = {}
+) -> tuple[dict[str, tuple[str, Optional[str], tuple[str, ...]]], list[str]]:
+    """Return (bound_name -> (module, imported_name, canonical_key), bad_import_reasons)."""
+    imp_map: dict[str, tuple[str, Optional[str], tuple[str, ...]]] = {}
     bad: list[str] = []
     for s in body:
         if isinstance(s, ast.Import):
-            for alias in s.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
+            for bound, mod, imp_attr, bkey in _stmt_import_bindings(s):
                 if bound in imp_map:
                     bad.append(f"duplicate_import_binding:{bound}:{ast.dump(s)}")
-                if alias.asname is None and "." in alias.name:
-                    imp_map[bound] = (alias.name, "__submodule__", ast.dump(s))
-                else:
-                    imp_map[bound] = (alias.name, None, ast.dump(s))
+                imp_map[bound] = (mod, imp_attr, bkey)
         elif isinstance(s, ast.ImportFrom):
             if s.level != 0 or not s.module:
                 for alias in s.names:
                     b_rel = alias.asname or alias.name
                     if b_rel in imp_map:
                         bad.append(f"duplicate_import_binding:{b_rel}:{ast.dump(s)}")
-                    imp_map[b_rel] = ("<relative>", alias.name, ast.dump(s))
+                    imp_map[b_rel] = ("<relative>", alias.name, ("rel", str(s.level), s.module or "", alias.name, b_rel))
                 bad.append(f"relative_import:{ast.unparse(s)}")
                 continue
             for alias in s.names:
                 if alias.name == "*":
                     bad.append(f"star_import:{s.module}")
-                    continue
-                bound = alias.asname or alias.name
+            for bound, mod, imp_attr, bkey in _stmt_import_bindings(s):
                 if bound in imp_map:
                     bad.append(f"duplicate_import_binding:{bound}:{ast.dump(s)}")
-                imp_map[bound] = (s.module, alias.name, ast.dump(s))
+                imp_map[bound] = (mod, imp_attr, bkey)
     return imp_map, bad
+
+
+def _module_mutated_tc_names(body: list[ast.stmt]) -> set[str]:
+    """Collect any module-scope writes/rebindings of ``TYPE_CHECKING`` or ``typing``."""
+    mutated: set[str] = set()
+    targets = ("TYPE_CHECKING", "typing")
+
+    def _visit(node: ast.AST, top_stmt: bool = False) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in targets:
+                mutated.add(node.name)
+            for dec in node.decorator_list:
+                _visit(dec)
+            for d in node.args.defaults:
+                _visit(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _visit(d)
+            for a in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *(x for x in (node.args.vararg, node.args.kwarg) if x is not None),
+            ):
+                if a.annotation is not None:
+                    _visit(a.annotation)
+            if node.returns is not None:
+                _visit(node.returns)
+            return
+        if isinstance(node, ast.ClassDef):
+            if node.name in targets:
+                mutated.add(node.name)
+            for dec in node.decorator_list:
+                _visit(dec)
+            for b in node.bases:
+                _visit(b)
+            for kw in node.keywords:
+                _visit(kw)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if not top_stmt:
+                for alias in node.names:
+                    if isinstance(node, ast.ImportFrom) and alias.name == "*":
+                        mutated.update(targets)
+                        continue
+                    bound = (
+                        alias.asname or alias.name.split(".", 1)[0]
+                        if isinstance(node, ast.Import)
+                        else alias.asname or alias.name
+                    )
+                    if bound in targets:
+                        mutated.add(bound)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.id in targets:
+                mutated.add(node.id)
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "typing"
+            and node.attr == "TYPE_CHECKING"
+        ):
+            mutated.add("typing.TYPE_CHECKING")
+        elif isinstance(node, ast.ExceptHandler) and node.name in targets:
+            mutated.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name in targets:
+            mutated.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest in targets:
+            mutated.add(node.rest)
+        for ch in ast.iter_child_nodes(node):
+            _visit(ch)
+
+    for s in body:
+        _visit(s, top_stmt=True)
+    return mutated
+
+
+def _is_canonical_type_checking_guard(
+    stmt: ast.stmt,
+    seen_bindings: set[tuple[str, ...]],
+    mutated: set[str],
+) -> bool:
+    """True iff ``stmt`` is a canonical ``if [typing.]TYPE_CHECKING:`` import-only block."""
+    if not isinstance(stmt, ast.If):
+        return False
+    test = stmt.test
+    is_tc = (
+        isinstance(test, ast.Name)
+        and test.id == "TYPE_CHECKING"
+        and ("from", "typing", "TYPE_CHECKING", "TYPE_CHECKING") in seen_bindings
+        and "TYPE_CHECKING" not in mutated
+    )
+    is_typing_tc = (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+        and test.attr == "TYPE_CHECKING"
+        and ("import", "typing", "typing") in seen_bindings
+        and "typing" not in mutated
+        and "typing.TYPE_CHECKING" not in mutated
+    )
+    if not (is_tc or is_typing_tc):
+        return False
+    return all(
+        isinstance(b, (ast.Import, ast.ImportFrom, ast.Pass))
+        or (
+            isinstance(b, ast.Expr)
+            and isinstance(b.value, ast.Constant)
+            and isinstance(b.value.value, str)
+        )
+        for b in stmt.body
+    )
 
 
 def _find_name_users(
@@ -366,7 +526,22 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
     refused_fns: list[str] = []
     imports_out: list[ImportChange] = []
 
-    # Check top-level imports (including removed relative or shadowed imports)
+    # Keep __future__ directives strictly unchanged.
+    o_future = [
+        ast.dump(s)
+        for s in ot.body
+        if isinstance(s, ast.ImportFrom) and s.module == "__future__"
+    ]
+    n_future = [
+        ast.dump(s)
+        for s in nt.body
+        if isinstance(s, ast.ImportFrom) and s.module == "__future__"
+    ]
+    if o_future != n_future:
+        refused.append("<module>: future_import_changed")
+
+    # Check top-level imports per individual binding (appending a new symbol to
+    # `from m import Base` no longer falsely marks `Base` changed).
     o_imp, o_bad_imp = _collect_top_imports(ot.body)
     n_imp, n_bad_imp = _collect_top_imports(nt.body)
     if n_bad_imp != o_bad_imp:
@@ -386,13 +561,21 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
     for bname in sorted(set(o_imp) - set(n_imp)):
         refused.append(f"<module>: import_removed ({bname})")
     changed_imp_names: dict[str, tuple[str, Optional[str]]] = {}
-    for bname, (mod, imp_attr, ndump) in n_imp.items():
+    for bname, (mod, imp_attr, nkey) in n_imp.items():
         prev = o_imp.get(bname)
-        if prev is None or prev[2] != ndump:
+        if prev is None:
             if imp_attr == "__submodule__":
                 refused.append(f"<module>: dotted_import_without_alias ({mod})")
             else:
                 changed_imp_names[bname] = (mod, imp_attr)
+        elif prev[2] != nkey:
+            refused.append(f"<module>: import_rebound ({bname})")
+
+    common_imp_keys = {
+        k for b, (_, _, k) in o_imp.items() if b in n_imp and n_imp[b][2] == k
+    }
+    o_tc_mutated = _module_mutated_tc_names(ot.body)
+    n_tc_mutated = _module_mutated_tc_names(nt.body)
 
     def walk_scope(o_body: list[ast.stmt], n_body: list[ast.stmt], prefix: str) -> None:
         o_defs: dict[str, list[ast.AST]] = defaultdict(list)
@@ -402,49 +585,67 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
         o_order: list[str] = []
         n_order: list[str] = []
 
-        common_imp_dumps = {
-            ast.dump(s)
-            for s in o_body
-            if isinstance(s, (ast.Import, ast.ImportFrom)) and not prefix
-        } & {
-            ast.dump(s)
-            for s in n_body
-            if isinstance(s, (ast.Import, ast.ImportFrom)) and not prefix
-        }
+        def _emit_imp_order(
+            stmt: ast.stmt, seen_keys: set[tuple[str, ...]], order_list: list[str]
+        ) -> bool:
+            is_raw = isinstance(stmt, ast.ImportFrom) and (
+                stmt.level != 0
+                or not stmt.module
+                or any(a.name == "*" for a in stmt.names)
+            )
+            if is_raw:
+                order_list.append(f"<imp_raw:{ast.dump(stmt)}>")
+                return True
+            emitted = False
+            for _, _, _, bkey in _stmt_import_bindings(stmt):
+                seen_keys.add(bkey)
+                if bkey in common_imp_keys:
+                    order_list.append(f"<imp:{bkey}>")
+                    emitted = True
+            return emitted
+
         o_has_imp_or_exec = False
+        o_seen_imp_keys: set[tuple[str, ...]] = set()
         for s in o_body:
             if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 o_defs[s.name].append(s)
                 o_order.append(f"<def:{s.name}>")
             elif isinstance(s, (ast.Import, ast.ImportFrom)) and not prefix:
-                d = ast.dump(s)
-                if d in common_imp_dumps:
+                if _emit_imp_order(s, o_seen_imp_keys, o_order):
                     o_has_imp_or_exec = True
-                    o_order.append(f"<imp:{d}>")
             elif not (
                 isinstance(s, ast.Expr)
                 and isinstance(s.value, ast.Constant)
                 and isinstance(s.value.value, str)
             ):
                 o_has_imp_or_exec = True
-                d = ast.dump(s)
+                if not prefix and _is_canonical_type_checking_guard(
+                    s, o_seen_imp_keys, o_tc_mutated
+                ):
+                    d = f"<tc_guard:{ast.dump(s.test)}:{[ast.dump(x) for x in s.orelse]}>"
+                else:
+                    d = ast.dump(s)
                 o_exec.append(d)
                 o_order.append(d)
 
+        n_seen_imp_keys: set[tuple[str, ...]] = set()
         for s in n_body:
             if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 n_defs[s.name].append(s)
                 n_order.append(f"<def:{s.name}>")
             elif isinstance(s, (ast.Import, ast.ImportFrom)) and not prefix:
-                d = ast.dump(s)
-                if d in common_imp_dumps:
-                    n_order.append(f"<imp:{d}>")
+                _emit_imp_order(s, n_seen_imp_keys, n_order)
             elif not (
                 isinstance(s, ast.Expr)
                 and isinstance(s.value, ast.Constant)
                 and isinstance(s.value.value, str)
             ):
-                d = ast.dump(s)
+                if not prefix and _is_canonical_type_checking_guard(
+                    s, n_seen_imp_keys, n_tc_mutated
+                ):
+                    d = f"<tc_guard:{ast.dump(s.test)}:{[ast.dump(x) for x in s.orelse]}>"
+                else:
+                    d = ast.dump(s)
                 n_exec.append(d)
                 n_order.append(d)
 
@@ -659,11 +860,13 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
     usage = _find_name_users(nt, track_names) if track_names else {}
 
     swapped_or_added = set(changed) | set(added_raw) | {k for k, _ in kernel_fns}
+    swapped_or_added_py = set(changed) | set(added_raw)
     added_structs: list[AddedFunction] = []
     for hname in added_raw:
         fn_users, mod_esc = usage.get(hname, (set(), False))
-        external_users = fn_users - (swapped_or_added - {hname})
-        unknown = bool(mod_esc or external_users or not fn_users)
+        non_self_users = fn_users - {hname}
+        external_users = non_self_users - (swapped_or_added_py - {hname})
+        unknown = bool(mod_esc or external_users or not non_self_users)
         if unknown:
             refused.append(f"{hname}: helper_escaped_or_uncalled")
             refused_fns.append(hname)
@@ -671,7 +874,7 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
             added_structs.append(
                 AddedFunction(
                     qualname=hname,
-                    callers=tuple(sorted(fn_users - {hname})),
+                    callers=tuple(sorted(non_self_users)),
                     has_unknown_callers=False,
                 )
             )

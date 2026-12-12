@@ -21,7 +21,7 @@ Development and fast-iteration facility behind `--enable-live-update` (disabled 
 
 The following remaining dynamic Python / CUDA edge cases are handled by explicit developer rules rather than speculative static heuristics:
 
-1. **Supported Configurations**: Single-node TP (`dp_size == 1`), Python 3.12+, development/debugging only. Unsupported modes (e.g., speculative decoding) are rejected at launch validation.
+1. **Supported Configurations**: Single-node TP (`dp_size == 1`), Python 3.12+, development/debugging only, with canonical `typing.TYPE_CHECKING` kept `False` at runtime. Unsupported modes (e.g., speculative decoding) are rejected at launch validation.
 2. **Cross-Module Plain-Dict / Closure Caches**:
    - `@functools.lru_cache` / `@functools.cache` wrappers in loaded `sglang.*` modules are cleared automatically on swap/rebuild (`stages.clear_sglang_lru_caches()`).
    - Functions that mutate same-file module-level mutable containers (`dict`/`defaultdict`/`set`/`list`) or `self.*cache*` attributes are conservatively escalated to `WARM_RESTART` by `differ.py`.

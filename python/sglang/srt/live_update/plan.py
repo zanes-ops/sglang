@@ -1516,16 +1516,35 @@ def plan(
 
             obs = _observed_stages(rank_recs, p, q)
             if not obs and q in added_by_qual:
-                a_info = added_by_qual[q]
-                if not a_info.has_unknown_callers and a_info.callers:
-                    caller_obs_list = [
-                        _observed_stages(rank_recs, p, c_q)
-                        for c_q in a_info.callers
+                # Backward BFS over added-helper caller edges: handles arbitrary depth,
+                # diamonds, and mutual recursion (`F -> _a <-> _b <- G`) while rejecting
+                # unrooted cycles (`_a <-> _b`) and propagating every root's stages.
+                bfs_q = [q]
+                visited_added: set[str] = {q}
+                boundary_roots: set[str] = set()
+                valid_dag = True
+                while bfs_q and valid_dag:
+                    cur = bfs_q.pop()
+                    a_info = added_by_qual[cur]
+                    if a_info.has_unknown_callers or not a_info.callers:
+                        valid_dag = False
+                        break
+                    for c_q in a_info.callers:
+                        if c_q in added_by_qual:
+                            if c_q not in visited_added:
+                                visited_added.add(c_q)
+                                bfs_q.append(c_q)
+                        else:
+                            boundary_roots.add(c_q)
+                if valid_dag and boundary_roots:
+                    root_obs_list = [
+                        _observed_stages(rank_recs, p, r_q)
+                        for r_q in sorted(boundary_roots)
                     ]
-                    if all(caller_obs_list):
+                    if all(root_obs_list):
                         merged_obs: dict[Stage, tuple[Any, ...]] = {}
-                        for co in caller_obs_list:
-                            merged_obs.update(co)
+                        for ro in root_obs_list:
+                            merged_obs.update(ro)
                         obs = merged_obs
 
             leaf = q.rsplit(".", 1)[-1]

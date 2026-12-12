@@ -23,9 +23,8 @@ def test_swap_defaults_lru_cache_and_frozen_gc_isolation() -> None:
             "    @staticmethod\n"
             "    def calc(x: int, scale: int = 2) -> int:\n"
             "        return x * scale\n"
-            "def f(x=sentinel, k: int = 1, seen={}) -> int:\n"
-            "    seen['hit'] = True\n"
-            "    return k\n"
+            "def f(x=sentinel, k: int = 1) -> int:\n"
+            "    return k if x is sentinel else -k\n"
         )
         s2 = s1.replace("scale: int = 2", "scale: int = 10").replace(
             "k: int = 1", "k: int = 2"
@@ -47,7 +46,7 @@ def test_swap_defaults_lru_cache_and_frozen_gc_isolation() -> None:
             wr = weakref.ref(req)
             rep = swap.apply(module=m, old_src=s1, new_src=s2)
             assert m.f() == 2
-            assert m.f.__defaults__[2] == {"hit": True}
+            assert m.f.__defaults__[0] is m.sentinel
             assert m.Box.calc(3) == 30
             swap.verify(module=m, expected_src=s2)
             del req

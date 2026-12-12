@@ -107,28 +107,47 @@ def _collect_triton_chain(obj: Any) -> list[Any]:
 def _copy_jit_dict_in_place(
     dst_obj: Any, src_obj: Any, mod_dict: dict[str, Any]
 ) -> None:
-    """Update ``dst_obj.__dict__`` from ``src_obj.__dict__``, preserving live object identity,
-    ``pre_run_hooks``, ``device_caches`` bound-method factory, and module helper bindings."""
-    if dst_obj is src_obj:
-        return
-    saved_hooks = list(getattr(dst_obj, "pre_run_hooks", ()) or ())
-    dst_obj.__dict__.clear()
-    dst_obj.__dict__.update(src_obj.__dict__)
-    if saved_hooks and callable(getattr(dst_obj, "add_pre_run_hook", None)):
-        cur_hooks = getattr(dst_obj, "pre_run_hooks", None)
-        for hk in saved_hooks:
-            if not cur_hooks or hk not in cur_hooks:
-                dst_obj.add_pre_run_hook(hk)
+    """Copy Triton state while preserving live identity, hooks, and bound methods."""
+    if dst_obj is not src_obj:
+        saved_hooks = list(getattr(dst_obj, "pre_run_hooks", ()) or ())
+        dst_obj.__dict__.clear()
+        dst_obj.__dict__.update(src_obj.__dict__)
+        if saved_hooks and callable(getattr(dst_obj, "add_pre_run_hook", None)):
+            cur_hooks = getattr(dst_obj, "pre_run_hooks", None)
+            for hk in saved_hooks:
+                if not cur_hooks or hk not in cur_hooks:
+                    dst_obj.add_pre_run_hook(hk)
 
-    def _rebind_fn(fn_cand: Any) -> Any:
-        target_mod_name = mod_dict.get("__name__")
+        for k, v in list(dst_obj.__dict__.items()):
+            if isinstance(v, types.MethodType) and v.__self__ is src_obj:
+                setattr(dst_obj, k, types.MethodType(v.__func__, dst_obj))
+            elif (
+                isinstance(v, defaultdict)
+                and isinstance(v.default_factory, types.MethodType)
+                and v.default_factory.__self__ is src_obj
+            ):
+                rebound_dd: defaultdict[Any, Any] = defaultdict(
+                    types.MethodType(v.default_factory.__func__, dst_obj)
+                )
+                rebound_dd.update(v)
+                setattr(dst_obj, k, rebound_dd)
+
+    _rebind_jit_globals(dst_obj, mod_dict)
+
+
+def _rebind_jit_globals(dst_obj: Any, mod_dict: dict[str, Any]) -> None:
+    """Bind kernel functions and callbacks to the live module's globals."""
+    target_mod_name = mod_dict.get("__name__")
+
+    def _rebind_fn(fn_cand: Any, *, reuse_named_helper: bool = True) -> Any:
         if (
             isinstance(fn_cand, types.FunctionType)
             and fn_cand.__module__ == target_mod_name
             and fn_cand.__globals__ is not mod_dict
         ):
             if (
-                fn_cand.__name__ != "<lambda>"
+                reuse_named_helper
+                and fn_cand.__name__ != "<lambda>"
                 and "." not in fn_cand.__qualname__
                 and isinstance(mod_dict.get(fn_cand.__name__), types.FunctionType)
             ):
@@ -147,18 +166,8 @@ def _copy_jit_dict_in_place(
         return fn_cand
 
     for k, v in list(dst_obj.__dict__.items()):
-        if isinstance(v, types.MethodType) and v.__self__ is src_obj:
-            setattr(dst_obj, k, types.MethodType(v.__func__, dst_obj))
-        elif (
-            isinstance(v, defaultdict)
-            and isinstance(v.default_factory, types.MethodType)
-            and v.default_factory.__self__ is src_obj
-        ):
-            rebound_dd: defaultdict[Any, Any] = defaultdict(
-                types.MethodType(v.default_factory.__func__, dst_obj)
-            )
-            rebound_dd.update(v)
-            setattr(dst_obj, k, rebound_dd)
+        if k in ("fn", "base_fn") and isinstance(v, types.FunctionType):
+            setattr(dst_obj, k, _rebind_fn(v, reuse_named_helper=False))
         elif k == "values" and isinstance(v, dict):
             setattr(dst_obj, k, {hk: _rebind_fn(hfn) for hk, hfn in v.items()})
         elif k in (
@@ -169,20 +178,6 @@ def _copy_jit_dict_in_place(
             "do_bench",
         ) and isinstance(v, types.FunctionType):
             setattr(dst_obj, k, _rebind_fn(v))
-        elif k in ("fn", "base_fn") and isinstance(v, types.FunctionType):
-            target_mod_name = mod_dict.get("__name__")
-            if v.__module__ == target_mod_name and v.__globals__ is not mod_dict:
-                rf = types.FunctionType(
-                    v.__code__,
-                    mod_dict,
-                    v.__name__,
-                    v.__defaults__,
-                    v.__closure__,
-                )
-                rf.__qualname__ = v.__qualname__
-                rf.__kwdefaults__ = v.__kwdefaults__
-                rf.__annotations__ = dict(getattr(v, "__annotations__", {}) or {})
-                setattr(dst_obj, k, rf)
         elif k == "configs" and isinstance(v, list):
             for cfg in v:
                 ph = getattr(cfg, "pre_hook", None)
@@ -222,6 +217,9 @@ def _clear_all_sglang_triton_caches() -> int:
                 seen.add(id(val))
                 _clear_triton_runtime_caches(val)
                 cleared += 1
+    rec_mod = sys.modules.get("sglang.srt.live_update.recorder")
+    if rec_mod is not None and hasattr(rec_mod, "clear_triton_launch_cache"):
+        rec_mod.clear_triton_launch_cache()
     return cleared
 
 
@@ -403,15 +401,18 @@ class TritonKernelAdapter(KernelAdapter):
                     _clear_triton_runtime_caches(old_val)
                     if _triton_jit_function_registry is not None:
                         inner = old_chain[-1]
-                        fn_k = getattr(inner, "_fn_name", f"{mod_name}:{attr}")
-                        _triton_jit_function_registry[fn_k] = inner
+                        new_inner = new_chain[-1]
+                        for rk, rv in list(_triton_jit_function_registry.items()):
+                            if rv is new_inner:
+                                _triton_jit_function_registry[rk] = inner
+                        _triton_jit_function_registry[f"{mod_name}:{attr}"] = inner
                 else:
                     if old_val is not None:
                         replaced_attrs.append((attr, old_val))
                     else:
                         added_attrs.append(attr)
                     for nc in new_chain:
-                        _copy_jit_dict_in_place(nc, nc, mod_obj.__dict__)
+                        _rebind_jit_globals(nc, mod_obj.__dict__)
                     setattr(mod_obj, attr, new_val)
                     if old_val is not None:
                         for m in list(sys.modules.values()):

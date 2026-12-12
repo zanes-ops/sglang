@@ -15,8 +15,8 @@ import ast
 import copy
 import importlib
 import math
-import sys
 import types
+from collections.abc import MutableMapping, MutableSequence, MutableSet, Sequence
 from typing import Any, Optional
 
 import msgspec
@@ -215,6 +215,26 @@ def _extract_ast_default_specs(
     return out
 
 
+def _contains_mutable_container(value: object) -> bool:
+    if isinstance(value, (MutableMapping, MutableSequence, MutableSet, bytearray)):
+        return True
+    return isinstance(value, (tuple, frozenset)) and any(
+        _contains_mutable_container(item) for item in value
+    )
+
+
+def _has_safe_closure(fn: types.FunctionType) -> bool:
+    if not fn.__closure__:
+        return True
+    # Allow the defining class captured by zero-argument super().
+    try:
+        return fn.__code__.co_freevars == ("__class__",) and isinstance(
+            fn.__closure__[0].cell_contents, type
+        )
+    except ValueError:  # Empty cell.
+        return False
+
+
 def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
     """Swap the functions of ``module`` whose body or literal defaults differ."""
     fdiff = differ.diff_source(old_src, new_src)
@@ -232,15 +252,6 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
     changed_set = set(fdiff.changed)
     old_specs = _extract_ast_default_specs(old_src, changed_set)
     new_specs = _extract_ast_default_specs(new_src, changed_set)
-
-    target_old_codes = {c for q in changed_set for c in old_codes.get(q, ())}
-    cur_frame = sys._getframe(0)
-    for tid, frame in sys._current_frames().items():
-        f = frame
-        while f is not None:
-            if f is not cur_frame and f.f_code in target_old_codes:
-                raise Refused([f"{f.f_code.co_qualname}: active frame on thread {tid}"])
-            f = f.f_back
 
     live_fns, caches_by_fn = _module_functions(module, filename, changed_set)
     matched_quals = {fn.__code__.co_qualname for fn in live_fns}
@@ -262,6 +273,15 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
 
     for fn in live_fns:
         qual = fn.__code__.co_qualname
+        old_rt_pos = fn.__defaults__ or ()
+        old_rt_kw = fn.__kwdefaults__ or {}
+        if _contains_mutable_container(old_rt_pos) or any(
+            _contains_mutable_container(v) for v in old_rt_kw.values()
+        ):
+            raise Refused([f"{qual}: mutable_default_state"])
+        if not _has_safe_closure(fn):
+            raise Refused([f"{qual}: stateful_closure"])
+
         olds = sorted(old_codes.get(qual, []), key=lambda c: c.co_firstlineno)
         news = sorted(new_codes.get(qual, []), key=lambda c: c.co_firstlineno)
         lines = [c.co_firstlineno for c in olds]
@@ -281,7 +301,6 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
         if update_defs:
             o_p, o_k = old_specs.get(qual, ([], []))
             n_p, n_k = new_specs[qual]
-            old_rt_pos = fn.__defaults__ or ()
             old_pos_map = {
                 pname: (old_rt_pos[i], adump)
                 for i, (pname, _, adump) in enumerate(o_p)
@@ -297,7 +316,6 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
                     raise Refused([f"{qual}: non-literal default changed on {pname}"])
             pos_d = tuple(built_pos) if built_pos else None
 
-            old_rt_kw = fn.__kwdefaults__ or {}
             old_kw_dumps = {kname: adump for kname, _, adump in o_k}
             built_kw: dict[str, Any] = {}
             for kname, lval, ndump in n_k:
@@ -383,55 +401,56 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
     )
 
 
-def verify(*, module: types.ModuleType, expected_src: str) -> None:
-    """Raise if ``module``'s live callables do not match ``expected_src``."""
+def verify(
+    *,
+    module: types.ModuleType,
+    expected_src: str,
+    targets: Optional[Sequence[str]] = None,
+) -> None:
+    """Require all targets to match, or check all matching live callables by default."""
     filename = getattr(module, "__file__", None) or "<module>"
-    exp_tree = ast.parse(expected_src)
     exp_codes: dict[str, list[types.CodeType]] = {}
     _collect_codes(
         compile(expected_src, filename, "exec", dont_inherit=True), exp_codes
     )
 
-    kernel_quals: set[str] = set()
-    for top_k in exp_tree.body:
-        if isinstance(top_k, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if differ._classify_decorators(top_k)[0] == "kernel":
-                kernel_quals.add(top_k.name)
-        elif isinstance(top_k, ast.ClassDef):
-            for mk in top_k.body:
-                if isinstance(mk, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if differ._classify_decorators(mk)[0] == "kernel":
-                        kernel_quals.add(f"{top_k.name}.{mk.name}")
+    if targets is None:
+        quals = {q for q in exp_codes if q != "<module>" and ".<locals>." not in q}
+        required: set[str] = set()
+        for node in ast.parse(expected_src).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind, _ = differ._classify_decorators(node)
+                if kind == "kernel":
+                    quals.discard(node.name)
+                elif kind == "plain" and isinstance(node, ast.FunctionDef):
+                    required.add(node.name)
+            elif isinstance(node, ast.ClassDef):
+                for method in node.body:
+                    if (
+                        isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and differ._classify_decorators(method)[0] == "kernel"
+                    ):
+                        quals.discard(f"{node.name}.{method.name}")
+    else:
+        quals = set(targets)
+        required = quals
 
-    top_quals = {
-        q
-        for q in exp_codes
-        if q != "<module>" and ".<locals>." not in q and q not in kernel_quals
-    }
-    exp_specs = _extract_ast_default_specs(expected_src, top_quals)
-    live_fns, _ = _module_functions(module, filename, top_quals)
+    exp_specs = _extract_ast_default_specs(expected_src, quals)
+    live_fns, _ = _module_functions(module, filename, quals)
     live_by_qual: dict[str, list[types.FunctionType]] = {}
     for fn in live_fns:
         live_by_qual.setdefault(fn.__code__.co_qualname, []).append(fn)
 
-    required_top_fns = {
-        s.name
-        for s in exp_tree.body
-        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and s.name not in kernel_quals
-    }
-    for qual in top_quals:
-        fns = live_by_qual.get(qual, [])
-        if not fns:
-            if qual in required_top_fns:
-                raise RuntimeError(f"Live function {qual} missing from module")
-            continue
+    for qual in required:
+        if qual not in live_by_qual:
+            raise RuntimeError(f"Live function {qual} missing from module")
+    for qual, fns in live_by_qual.items():
         exp_fps = {_code_fingerprint(c) for c in exp_codes.get(qual, ())}
         p_sp, k_sp = exp_specs.get(qual, ([], []))
         for fn in fns:
             if _code_fingerprint(fn.__code__) not in exp_fps:
                 raise RuntimeError(f"Live function {qual} code/constants mismatch")
-            if len(fns) == 1:
+            if targets is not None or len(fns) == 1:
                 rt_pos = fn.__defaults__ or ()
                 if len(rt_pos) != len(p_sp):
                     raise RuntimeError(

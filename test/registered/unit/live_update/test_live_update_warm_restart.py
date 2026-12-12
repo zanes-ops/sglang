@@ -96,7 +96,26 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     assert tm_installed.server_status == "Up"
     assert tm_installed.max_req_input_len == 32768
 
-    # 2. Warm restart with changed weight_digest -> bumps WeightCache generation!
+    # 2. Fail fast BEFORE stopping watchdog or killing workers if daemon refresh lacks callback!
+    ev_len_before = len(events)
+    try:
+        coord.warm_restart(
+            tree_digest="tdig_v3",
+            weight_digest="wdig_v2",
+            forward_digest="fdig_v3",
+            reload_weights=True,
+            invalidate_graph_archive=True,
+        )
+        raise AssertionError("Expected RuntimeError when refresh_weight_daemon_fn is missing")
+    except RuntimeError as exc:
+        assert "refresh_weight_daemon_fn" in str(exc)
+    assert len(events) == ev_len_before
+    assert handles.weight_tracker.active_weight_digest == "wdig_v1"
+    assert handles.weight_tracker.generation == 0
+
+    # 3. With refresh callback wired, changed weight_digest refreshes and bumps WeightCache generation!
+    refreshed: list[tuple[str, int]] = []
+    coord._refresh_weight_daemon_fn = lambda wd, wg: refreshed.append((wd, wg))
     r2 = coord.warm_restart(
         tree_digest="tdig_v3",
         weight_digest="wdig_v2",
@@ -106,4 +125,5 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     )
     assert r2["reused_weight_cache"] is False
     assert r2["weight_cache_generation"] == 1
+    assert refreshed == [("wdig_v2", 1)]
     assert coord.generation == 2

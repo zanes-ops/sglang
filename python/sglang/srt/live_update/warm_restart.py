@@ -14,7 +14,7 @@ When ``WeightCacheDaemon`` (``#50943`` / ``#53081`` / ``#51486``) is attached:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 import signal
 from typing import Any, Callable, Optional, Sequence
@@ -145,6 +145,22 @@ class WarmRestartCoordinator:
     ) -> dict[str, Any]:
         """Stop watchdog, SIGKILL old worker group simultaneously, respawn from updated
         ``SourceTree``, swap global ``TokenizerManager`` with ``ServerStatus.Up``, and re-arm watchdog."""
+        tracker = self._handles.weight_tracker
+        # decide_reuse advances the generation on a cache miss, so preview on a copy.
+        reuse_wc, wc_gen = replace(tracker).decide_reuse(
+            candidate_weight_digest=weight_digest,
+            reload_weights=reload_weights,
+        )
+        refresh = self._refresh_weight_daemon_fn
+        if not reuse_wc and refresh is None:
+            if tracker.active_weight_digest:
+                err = RuntimeError(
+                    "WeightCacheDaemon refresh requires refresh_weight_daemon_fn"
+                )
+                err.preflight_only = True  # type: ignore[attr-defined]
+                raise err
+            wc_gen = tracker.generation  # No daemon attached.
+
         if self._handles.watchdog is not None:
             self._handles.watchdog.stop()
 
@@ -153,17 +169,15 @@ class WarmRestartCoordinator:
             old_pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
         )
 
-        reuse_wc, wc_gen = self._handles.weight_tracker.decide_reuse(
-            candidate_weight_digest=weight_digest,
-            reload_weights=reload_weights,
-        )
         # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
         next_gen = self._handles.generation + 1
         os.environ["SGLANG_LIVE_UPDATE_GEN"] = str(next_gen)
         os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
         os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
-        if not reuse_wc and self._refresh_weight_daemon_fn is not None:
-            self._refresh_weight_daemon_fn(weight_digest, wc_gen)
+        if not reuse_wc and refresh is not None:
+            refresh(weight_digest, wc_gen)
+            tracker.active_weight_digest = weight_digest
+            tracker.generation = wc_gen
 
         sargs = self._handles.server_args
         new_port_args = self._port_args_factory(sargs)

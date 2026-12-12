@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import ast
 import copy
-import importlib
 import math
+import sys
 import types
 from collections.abc import MutableMapping, MutableSequence, MutableSet, Sequence
 from typing import Any, Optional
@@ -333,15 +333,39 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
 
     resolved_imports: list[tuple[str, object]] = []
     for imp in fdiff.imports:
-        if imp.imported_name == "__submodule__":
-            top_m = importlib.import_module(imp.module)
-            val: object = importlib.import_module(imp.module.split(".", 1)[0])
-            _ = top_m
-        elif imp.imported_name is not None:
-            mod_obj = importlib.import_module(imp.module)
-            val = getattr(mod_obj, imp.imported_name)
+        if imp.bound_name in module.__dict__:
+            raise Refused([f"{imp.bound_name}: import_binding_collision"])
+        mod_obj = sys.modules.get(imp.module)
+        if type(mod_obj) is not types.ModuleType or getattr(
+            getattr(mod_obj, "__spec__", None), "_initializing", False
+        ):
+            raise Refused([f"{imp.module}: import_module_not_loaded_or_unsupported"])
+        if imp.imported_name is not None:
+            if imp.imported_name not in mod_obj.__dict__:
+                raise Refused(
+                    [f"{imp.module}.{imp.imported_name}: missing_from_module_dict"]
+                )
+            val: object = mod_obj.__dict__[imp.imported_name]
+        elif "." in imp.module:
+            parts = imp.module.split(".")
+            cur: object = sys.modules.get(parts[0])
+            if type(cur) is not types.ModuleType or getattr(
+                getattr(cur, "__spec__", None), "_initializing", False
+            ):
+                raise Refused([f"{parts[0]}: import_module_not_loaded_or_unsupported"])
+            for part in parts[1:]:
+                if (
+                    type(cur) is not types.ModuleType
+                    or getattr(getattr(cur, "__spec__", None), "_initializing", False)
+                    or part not in cur.__dict__
+                ):
+                    raise Refused(
+                        [f"{imp.module}: dotted_import_attr_unresolved ({part})"]
+                    )
+                cur = cur.__dict__[part]
+            val = cur
         else:
-            val = importlib.import_module(imp.module)
+            val = mod_obj
         resolved_imports.append((imp.bound_name, val))
 
     added_fns: list[tuple[str, types.FunctionType]] = []

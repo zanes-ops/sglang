@@ -24,6 +24,7 @@ import threading
 import time
 import types
 import uuid
+from collections import deque
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 import msgspec
@@ -49,6 +50,13 @@ from sglang.srt.live_update.stages import ResetRegistry, WeightCorruptedError
 from sglang.srt.live_update.swap import SwapReport
 
 
+# Reserve space for the launch tree and the current head in addition to
+# every reachable rollback target. Repeated digests still count as separate
+# undo steps (they can carry different kernel bindings).
+_ROLLBACK_LIMIT = 8
+_TREE_LIMIT = _ROLLBACK_LIMIT + 2
+
+
 class Phase(str, enum.Enum):
     CHECK = "check"
     PREPARE = "prepare"
@@ -67,6 +75,7 @@ class EngineState(str, enum.Enum):
 
 
 class RankStep(str, enum.Enum):
+    SNAPSHOT = "snapshot"
     QUIESCE = "quiesce"
     ABORT = "abort"
     SWAP_AND_FLUSH = "swap_and_flush"
@@ -120,6 +129,8 @@ class LiveUpdateStatus(msgspec.Struct, frozen=True, kw_only=True):
     forward_digest: str = ""
     # Live updates since the ranks started; 0 means they run as after a cold start.
     updates: int = 0
+    rollback_depth: int = 0
+    retained_versions: int = 0
     loaded_kernels: dict[str, str] = {}
     last_error: str = ""
 
@@ -305,6 +316,8 @@ class RankUpdater:
     ) -> RankStepReply:
         """Execute one lockstep barrier step on this rank without crashing Scheduler."""
         try:
+            if step == RankStep.SNAPSHOT:
+                return self._reply(tx_id, step, record=self._snapshot_fn())
             if step == RankStep.QUIESCE:
                 return self._step_quiesce(tx_id)
             if step == RankStep.ABORT:
@@ -565,12 +578,13 @@ class LiveUpdateManager:
         self._last_good_digest = source_tree.digest()
         self._last_good_w = source_tree.weight_digest()
         self._last_good_f = source_tree.forward_digest()
+        self._launch_digest = self._last_good_digest
         self._retained_trees: dict[str, dict[str, bytes]] = {
             self._last_good_digest: source_tree.read_all_bytes()
         }
         self._weights_tainted = False
         self._pending: Optional[_PendingBundle] = None
-        self._history: list[_CommittedEntry] = []
+        self._history: deque[_CommittedEntry] = deque(maxlen=_ROLLBACK_LIMIT)
         self._active_kernels: dict[str, KernelBuild] = {}
         self._updates = 0
         self._last_error = ""
@@ -585,6 +599,8 @@ class LiveUpdateManager:
             weight_digest=self._last_good_w,
             forward_digest=self._last_good_f,
             updates=self._updates,
+            rollback_depth=len(self._history),
+            retained_versions=len(self._retained_trees),
             loaded_kernels={
                 name: b.digest
                 for name, b in sorted(self._active_kernels.items())
@@ -1223,18 +1239,60 @@ class LiveUpdateManager:
             msg = f"failed ({error}) and recovery incomplete ({detail})"
         return self._fail(msg, tx_id=tx_id, plan=plan, seconds=timings)
 
+    def _remember_tree(
+        self, digest: str, base_digest: str, patch: Mapping[str, Optional[bytes]]
+    ) -> None:
+        """Publish a verified head only after the transaction has succeeded.
+
+        Snapshot dictionaries share immutable file bytes. Their insertion order
+        tracks activation order, including rollbacks and same-digest restarts.
+        Update the undo stack before calling this so eviction sees its new pins.
+        """
+        trees = self._retained_trees
+        if digest in trees:
+            snapshot = trees.pop(digest)
+        elif base_digest in trees:
+            snapshot = trees[base_digest].copy()
+            for path, data in patch.items():
+                if data is None:
+                    snapshot.pop(path, None)
+                elif snapshot.get(path) != data:
+                    snapshot[path] = data
+        else:
+            # The working tree diverged from all known versions. Never derive
+            # a snapshot from a different base, even during recovery.
+            snapshot = self._source_tree.read_all_bytes()
+        trees[digest] = snapshot
+        self._last_good_digest = digest
+        if len(trees) > _TREE_LIMIT:
+            pinned = {self._launch_digest, digest}
+            pinned.update(entry.prev_digest for entry in self._history)
+            oldest = next(key for key in trees if key not in pinned)
+            del trees[oldest]
+
+    def _snapshot_patch(
+        self, active: str, target: Mapping[str, bytes]
+    ) -> dict[str, Optional[bytes]]:
+        current = self._retained_trees.get(active)
+        if current is None:
+            # A failed write can leave the disk on an unpublished version.
+            current = self._source_tree.read_all_bytes()
+        patch: dict[str, Optional[bytes]] = {
+            p: None for p in current if p not in target
+        }
+        for path, raw in target.items():
+            if current.get(path) != raw:
+                patch[path] = raw
+        return patch
+
     def _restore_tree_snapshot(self, target_digest: str) -> bool:
-        if self._source_tree.digest() == target_digest:
+        active = self._source_tree.digest()
+        if active == target_digest:
             return True
         snap = self._retained_trees.get(target_digest)
         if snap is None:
             return False
-        cur = self._source_tree.read_all_bytes()
-        patch: dict[str, Optional[bytes]] = {p: None for p in set(cur) - set(snap)}
-        for p, raw in snap.items():
-            if cur.get(p) != raw:
-                patch[p] = raw
-        self._source_tree.write_bytes(patch)
+        self._source_tree.write_bytes(self._snapshot_patch(active, snap))
         return self._source_tree.digest() == target_digest
 
     def _quiesce_and_recheck(
@@ -1498,10 +1556,12 @@ class LiveUpdateManager:
             if from_pending:
                 self._pending = None
             new_digest = self._source_tree.digest()
-            self._last_good_digest = new_digest
+            if new_digest != prep.candidate_digest:
+                if not self._restore_tree_snapshot(self._last_good_digest):
+                    self._publish_state(EngineState.UNHEALTHY)
+                return self._fail("Committed tree digest mismatch", tx_id=prep.tx_id)
             self._last_good_w = self._source_tree.weight_digest()
             self._last_good_f = self._source_tree.forward_digest()
-            self._retained_trees[new_digest] = self._source_tree.read_all_bytes()
             if self._history and self._history[-1].head_digest == prep.base_digest:
                 prev_entry = self._history[-1]
                 merged_undo = dict(noop_undo)
@@ -1509,6 +1569,7 @@ class LiveUpdateManager:
                 self._history[-1] = msgspec.structs.replace(
                     prev_entry, head_digest=new_digest, undo_bytes=merged_undo
                 )
+            self._remember_tree(new_digest, prep.base_digest, bundle.raw_patch)
             st = self._publish_state(EngineState.SERVING, last_error="")
             return LiveUpdateReply(
                 success=True,
@@ -1577,10 +1638,8 @@ class LiveUpdateManager:
         ) -> None:
             for kb in prep.kernel_builds:
                 self._active_kernels[kb.name] = kb
-            self._last_good_digest = new_d
             self._last_good_w = prep.weight_digest
             self._last_good_f = prep.forward_digest
-            self._retained_trees[new_d] = self._source_tree.read_all_bytes()
             self._updates += 1
             self._history.append(
                 _CommittedEntry(
@@ -1592,6 +1651,7 @@ class LiveUpdateManager:
                     loaded_kernels=prep.loaded_kernels,
                 )
             )
+            self._remember_tree(new_d, prep.base_digest, bundle.raw_patch)
 
         try:
             b_err = self._run_four_step_barriers(
@@ -1678,6 +1738,11 @@ class LiveUpdateManager:
                 f"stale base_digest {base_digest!r} != current {active!r}"
             )
         if not self._history:
+            if self._updates:
+                return self._fail(
+                    "rollback history exhausted; restart with the launch digest "
+                    f"{self._launch_digest!r} or submit the desired files"
+                )
             return self._fail("no committed live update to roll back")
         entry = self._history[-1]
         if entry.head_digest != active:
@@ -1766,7 +1831,7 @@ class LiveUpdateManager:
             for prev_b in entry.previous_kernels:
                 if not prev_b.is_baseline:
                     self._active_kernels[prev_b.name] = prev_b
-            self._last_good_digest = restored
+            self._remember_tree(restored, active, norm_raw)
             self._last_good_w = cand_w
             self._last_good_f = cand_f
             self._updates = max(0, self._updates - 1)
@@ -1894,14 +1959,11 @@ class LiveUpdateManager:
                 )
             snap = self._retained_trees.get(target_digest)
             if snap is None:
-                return self._fail(f"unknown retained target_digest {target_digest!r}")
-            cur = self._source_tree.read_all_bytes()
-            raw_patch: dict[str, Optional[bytes]] = {
-                p: None for p in set(cur) - set(snap)
-            }
-            for p, raw in snap.items():
-                if cur.get(p) != raw:
-                    raw_patch[p] = raw
+                return self._fail(
+                    f"unknown retained target_digest {target_digest!r} "
+                    "(never committed or evicted); submit the desired files"
+                )
+            raw_patch = self._snapshot_patch(active, snap)
             base_digest = active
         else:
             if files is None:
@@ -1909,6 +1971,11 @@ class LiveUpdateManager:
                     "restart requires files or target_digest when healthy"
                 )
             raw_patch = self._encode_text_patch(files)
+
+        # Reject invalid Python syntax before tearing down healthy workers.
+        for path, data in raw_patch.items():
+            if data is not None and path.endswith(".py"):
+                compile(data, path, "exec", dont_inherit=True)
 
         staged, _, _, norm_raw, p, cand_w, cand_f, _, _ = self._stage_and_plan_bytes(
             base_digest=base_digest, raw_patch=raw_patch, budget=budget
@@ -1932,6 +1999,10 @@ class LiveUpdateManager:
         if reload_w:
             self._weights_tainted = True
         inv_arch = p.invalidate_graph_archive or reload_w
+        if reload_w:
+            p = msgspec.structs.replace(
+                p, reload_weights=True, invalidate_graph_archive=True
+            )
         same_head = expected_digest == self._last_good_digest
         carry_kernels = tuple(self._active_kernels.values()) if same_head else ()
 
@@ -1977,14 +2048,13 @@ class LiveUpdateManager:
 
         if reload_w:
             self._weights_tainted = False
-        self._last_good_digest = new_digest
         self._last_good_w = cand_w
         self._last_good_f = cand_f
-        self._retained_trees[new_digest] = self._source_tree.read_all_bytes()
         if not same_head:
             self._active_kernels.clear()
             self._history.clear()
             self._updates = 0
+        self._remember_tree(new_digest, active, norm_raw)
         st = self._publish_state(EngineState.SERVING, last_error="")
         return LiveUpdateReply(
             success=True,

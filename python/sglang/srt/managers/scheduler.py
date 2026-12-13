@@ -7739,7 +7739,7 @@ class Scheduler(
         return handle_scheduler_live_update_step(
             self.live_update_updater,
             recv_req,
-            tp_rank=self.tp_rank,
+            tp_rank=get_parallel().tp_rank,
             all_gather=control_request_all_gather_object,
         )
 

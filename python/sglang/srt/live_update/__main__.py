@@ -43,6 +43,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "--target-digest", default="", help="Retained target digest for restart."
         )
         p.add_argument("--tx-id", default="", help="Prepared transaction ID.")
+        if cmd == "restart":
+            p.add_argument(
+                "--force-reload-weights",
+                action="store_true",
+                help="Require a fresh weight generation when restarting workers.",
+            )
         p.add_argument(
             "--file",
             action="append",
@@ -82,6 +88,8 @@ def _build_client_payload(args: argparse.Namespace) -> dict[str, Any]:
     }
     if files or args.command in ("check", "prepare"):
         payload["files"] = files
+    if args.command == "restart" and args.force_reload_weights:
+        payload["force_reload_weights"] = True
     return payload
 
 

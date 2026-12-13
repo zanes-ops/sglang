@@ -12,7 +12,7 @@ import unittest
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import msgspec
 
@@ -417,6 +417,22 @@ def _standin_planner(
 
 
 class TestSourceTree(CustomTestCase):
+    def test_file_signatures_expire_on_replacement_and_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = SourceTree(tmp)
+            for n in range(32):
+                tree.write({"a.py": f"version = {n}\n"})
+                before = tree.digest()
+                staged = tree.stage({"a.py": "version = -1\n"}, base_digest=before)
+                try:
+                    self.assertNotEqual(staged.digest(), before)
+                    self.assertEqual(tree.digest(), before)
+                    self.assertEqual(len(tree._sig_cache), 1)
+                finally:
+                    staged.discard_staged()
+            tree.write({"a.py": None})
+            self.assertFalse(tree._sig_cache)
+
     def test_independent_copy_binary_crlf_and_conservative_weight_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -740,6 +756,97 @@ class TestMultiRankLiveUpdateManager(CustomTestCase):
             plan_fn=_standin_planner,
             backend_certified=True,
         )
+
+    def _commit_version(self, version):
+        result = self.mgr.commit(
+            base_digest=self.tree.digest(),
+            files={
+                "srt/models/toy_model.py": (
+                    f"SCALE = 1.0\r\ndef forward():\r\n    return {version}\r\n"
+                )
+            },
+        )
+        self.assertTrue(result.success, result)
+        return result.tree_digest
+
+    def test_commit_rollback_shares_bytes_and_bounds_retained_versions(self):
+        launch = self.tree.digest()
+        trees = self.mgr._retained_trees
+        binary = "kernels/gfx950.co"
+        with patch.object(self.tree, "read_all_bytes", side_effect=AssertionError):
+            for n in range(2, 34):
+                digest = self._commit_version(n)
+                if n == 2:
+                    first = digest
+                self.assertIs(trees[launch][binary], trees[digest][binary])
+                self.assertTrue(self.mgr.rollback(base_digest=digest).success)
+                self.assertEqual(self.mgr.status().rollback_depth, 0)
+                self.assertEqual(self.tree.digest(), launch)
+            self.assertEqual(self.mgr.status().retained_versions, 10)
+            self.assertNotIn(first, trees)
+            bad = self.mgr.restart(target_digest=first)
+            self.assertFalse(bad.success)
+            self.assertIn("evicted", bad.message)
+            self.assertFalse(self.sup.restarts)
+            self.assertEqual(self.tree.digest(), launch)
+            self.assertTrue(self.mgr.restart(target_digest=digest).success)
+            self.assertEqual(self.tree.digest(), digest)
+            self.assertTrue(self.mgr.restart(target_digest=launch).success)
+            self.assertEqual(self.tree.digest(), launch)
+
+    def test_undo_targets_survive_noops_and_failed_finalize_at_capacity(self):
+        launch = self.tree.digest()
+        heads = [self._commit_version(n) for n in range(2, 16)]
+        self.assertEqual(self.mgr.status().updates, len(heads))
+        self.assertEqual(self.mgr.status().rollback_depth, 8)
+        for i in range(15):
+            noop = self.mgr.commit(
+                base_digest=self.tree.digest(),
+                files={"srt/models/other.py": f"# {i}\ndef helper():\n    return 10\n"},
+            )
+            self.assertTrue(noop.success, noop)
+            self.assertEqual(noop.message, "noop")
+        active = self.tree.digest()
+        self.assertTrue(self.mgr.restart(target_digest=active).success)
+        before = list(self.mgr._retained_trees)
+        self.assertEqual(set(before), {launch, active, *heads[-9:-1]})
+        self.sup.drop_rank1_on = {RankStep.FINALIZE}
+        failed = self.mgr.commit(
+            base_digest=active,
+            files={
+                "srt/models/toy_model.py": "SCALE = 1.0\ndef forward(): return -1\n"
+            },
+        )
+        self.assertFalse(failed.success)
+        self.sup.drop_rank1_on.clear()
+        self.assertEqual(self.tree.digest(), active)
+        self.assertEqual(list(self.mgr._retained_trees), before)
+        for expected in reversed(heads[-9:-1]):
+            result = self.mgr.rollback(base_digest=self.tree.digest())
+            self.assertTrue(result.success, result)
+            self.assertEqual(result.tree_digest, expected)
+        self.assertEqual(self.mgr.status().updates, len(heads) - 8)
+        self.assertEqual(self.mgr.status().rollback_depth, 0)
+        self.assertIn("exhausted", self.mgr.rollback().message)
+        self.assertTrue(self.mgr.restart(target_digest=launch).success)
+        self.assertEqual(self.mgr.status().updates, 0)
+        self.assertEqual(self.tree.digest(), launch)
+
+    def test_restart_history_tracks_add_delete_and_binary_restore(self):
+        launch = self.tree.digest()
+        original = self.tree.read_all_bytes()
+        binary = "kernels/gfx950.co"
+        with patch.object(self.tree, "read_all_bytes", side_effect=AssertionError):
+            for n in range(16):
+                result = self.mgr.restart(
+                    base_digest=self.tree.digest(),
+                    files={binary: None, "extra.py": f"a = {n}\r\n"},
+                )
+                self.assertTrue(result.success, result)
+                self.assertLessEqual(self.mgr.status().retained_versions, 10)
+                self.assertNotIn(binary, self.mgr._retained_trees[result.tree_digest])
+            self.assertTrue(self.mgr.restart(target_digest=launch).success)
+        self.assertEqual(self.tree.read_all_bytes(), original)
 
     def test_commits_cross_file_noop_crlf_and_missing_finalize_recovery(self):
         d0 = self.tree.digest()

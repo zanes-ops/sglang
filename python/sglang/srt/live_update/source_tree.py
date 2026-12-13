@@ -130,13 +130,46 @@ def _remove_tree_files(target_dir: Path) -> None:
     target_dir.rmdir()
 
 
+class _StagedIndexOverlay:
+    """Share unchanged parent-file parse facts while isolating candidate-only writes."""
+
+    __slots__ = ("_parent", "_shared_keys", "_local")
+
+    def __init__(
+        self, parent: dict[str, tuple[bytes, object]], shared_keys: frozenset[str]
+    ) -> None:
+        self._parent = parent
+        self._shared_keys = shared_keys
+        self._local: dict[str, tuple[bytes, object]] = {}
+
+    def get(self, key: str, default=None):
+        if key in self._local:
+            return self._local[key]
+        if key in self._shared_keys:
+            return self._parent.get(key, default)
+        return default
+
+    def __setitem__(self, key: str, value: tuple[bytes, object]) -> None:
+        if key in self._shared_keys:
+            self._parent[key] = value
+        else:
+            self._local[key] = value
+
+    def pop(self, key: str, default=None):
+        return self._local.pop(key, default)
+
+
+# One signature per path, including the stat key for hardlinked staging files.
+_SignatureCache = dict[str, tuple[tuple[int, int, int, int], bytes, bytes]]
+
+
 class SourceTree:
     def __init__(
         self,
         root: str,
         *,
         _is_staged: bool = False,
-        _sig_cache: Optional[dict[tuple[int, int, int], tuple[bytes, bytes]]] = None,
+        _sig_cache: Optional[_SignatureCache] = None,
     ):
         # The engine's copy of the sglang package directory.
         root_path = Path(root)
@@ -147,8 +180,10 @@ class SourceTree:
         self._root = root_path.resolve()
         self.root = str(self._root)
         self._is_staged = _is_staged
-        # Keyed by (st_ino, st_size, st_mtime_ns) -> (raw_sha256, ast_or_bin_sig).
-        self._sig_cache: dict[tuple[int, int, int], tuple[bytes, bytes]] = (
+        # Reuse content-checked parse results across disposable staging trees.
+        # Only one entry per relative path. Plan builds fresh reverse edges.
+        self._file_index_cache: dict[str, tuple[bytes, object]] = {}
+        self._sig_cache: _SignatureCache = (
             dict(_sig_cache) if _sig_cache is not None else {}
         )
 
@@ -160,7 +195,7 @@ class SourceTree:
         *,
         use_hardlinks: bool,
         is_staged: bool = False,
-        sig_cache: Optional[dict[tuple[int, int, int], tuple[bytes, bytes]]] = None,
+        sig_cache: Optional[_SignatureCache] = None,
     ) -> SourceTree:
         src = src_root.resolve()
         if dst_root.exists() and any(dst_root.iterdir()):
@@ -255,17 +290,17 @@ class SourceTree:
 
     def _file_signatures(self, rel: str, fp: Path) -> tuple[int, bytes, bytes]:
         st = fp.stat()
-        key = (st.st_ino, st.st_size, st.st_mtime_ns)
-        cached = self._sig_cache.get(key)
-        if cached is not None:
-            return st.st_size, cached[0], cached[1]
+        key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        cached = self._sig_cache.get(rel)
+        if cached is not None and cached[0] == key:
+            return st.st_size, cached[1], cached[2]
         data = fp.read_bytes()
         raw_sha = hashlib.sha256(data).digest()
         if rel.endswith(".py"):
             sem_sig = _normalized_python_digest(data)
         else:
             sem_sig = b"bin:" + raw_sha
-        self._sig_cache[key] = (raw_sha, sem_sig)
+        self._sig_cache[rel] = (key, raw_sha, sem_sig)
         return len(data), raw_sha, sem_sig
 
     def digest(self) -> str:
@@ -361,6 +396,10 @@ class SourceTree:
                 use_hardlinks=True,
                 is_staged=True,
                 sig_cache=self._sig_cache,
+            )
+            shared_keys = frozenset(self._sig_cache) - set(normalized)
+            staged._file_index_cache = _StagedIndexOverlay(
+                self._file_index_cache, shared_keys
             )
             staged.write_bytes(normalized)
             return staged
@@ -480,6 +519,9 @@ class SourceTree:
         prev_idx = getattr(self, "_cached_tree_index", None)
         try:
             for rel, content in sorted(normalized.items()):
+                self._sig_cache.pop(rel, None)
+                if content is None:
+                    self._file_index_cache.pop(rel, None)
                 self._apply_one_bytes(
                     targets[rel],
                     content,

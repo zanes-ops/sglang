@@ -49,6 +49,9 @@ POST_CAPTURE_CALLS: frozenset[tuple[str, str]] = frozenset(
         ("", "resolve_min_free_slots"),
         ("", "set_random_seed"),
         ("device_module", "stream"),
+        ("device_module", "Stream"),
+        ("envs.SGLANG_PLB_STREAM_PRIORITY", "get"),
+        ("", "use_mlx"),
         ("draft_worker", "_draft_model_runners"),
         ("draft_worker", "prewarm_sampling"),
         ("get_context()", "override"),
@@ -135,6 +138,8 @@ def _call_receiver_and_name(func: ast.expr) -> tuple[str, str]:
             return (val.attr, func.attr)
         if isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
             return (f"{val.func.id}()", func.attr)
+        if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+            return (f"{val.value.id}.{val.attr}", func.attr)
         return ("<expr>", func.attr)
     return ("<indirect>", f"line {func.lineno}:{ast.unparse(func)}")
 

@@ -346,7 +346,9 @@ class _RecorderState:
                         self.rank = rank_val
                     except Exception:
                         pass
-            funcs_copy = {k: dict(v) for k, v in self.functions.items()}
+            # A parent snapshot may run in a management thread while the HTTP
+            # loop executes. Copy the outer dict atomically before iterating.
+            funcs_copy = {k: v.copy() for k, v in self.functions.copy().items()}
             missing: tuple[Stage, ...] = ()
             if role == ProcessRole.RANK and (
                 Stage.SERVE in self.stages_opened or not self.general_armed
@@ -621,7 +623,7 @@ def _evaluate_coverage_complete(state: _RecorderState) -> bool:
     if role == ProcessRole.RANK:
         return (
             Stage.SERVE in state.stages_opened
-            and Stage.FWD in {st for m in state.functions.values() for st in m}
+            and any(Stage.FWD in m for m in state.functions.copy().values())
             and all(s in state.stages_opened for s in _EXPECTED_RANK_STAGES)
         )
     return True
@@ -659,6 +661,14 @@ def arm(out_dir: str) -> None:
     _install_monitoring(state)
     _STATE = state
     atexit.register(state.flush_to_disk)
+
+
+def bind_process(role: ProcessRole, rank: int = 0) -> None:
+    """Use the launcher's explicit identity, including on a fresh worker generation."""
+    if _STATE is None or not _STATE.general_armed or _STATE.armed_late:
+        raise RuntimeError("Live update must be armed before importing the engine")
+    _STATE.role = role
+    _STATE.rank = rank
 
 
 def finish_warmup() -> bool:
@@ -741,6 +751,21 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
             disarm()
         else:
             state.flush_to_disk()
+
+
+def generation() -> int:
+    if _STATE is None:
+        raise RuntimeError("Live update recorder not initialized")
+    return _STATE.generation
+
+
+def serving_snapshot() -> StageRecord:
+    """Requested by the parent after warmup, then on each planning pass."""
+    if _STATE is None:
+        raise RuntimeError("Live update recorder not initialized")
+    if not _STATE.coverage_complete:
+        finish_warmup()
+    return _STATE.to_record()
 
 
 def snapshot() -> Optional[StageRecord]:

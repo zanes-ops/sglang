@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import enum
+import hashlib
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -85,6 +86,8 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
 
 # Subsystem ownership boundaries relative to python/sglang/
 _PARENT_HTTP_PREFIXES: tuple[str, ...] = (
+    "__init__.py",
+    "srt/live_update/",
     "srt/entrypoints/",
     "srt/managers/tokenizer_",
     "srt/managers/io_struct.py",
@@ -566,11 +569,29 @@ _FORWARD_ROOT_BASES: frozenset[str] = frozenset(
 )
 
 
+class _FileFacts(msgspec.Struct):
+    """Local per-file facts only; never share derived importer sets across trees."""
+
+    called: set[str] = msgspec.field(default_factory=set)
+    weight_calls: set[str] = msgspec.field(default_factory=set)
+    headers: set[str] = msgspec.field(default_factory=set)
+    modules: set[str] = msgspec.field(default_factory=set)
+    imports: set[str] = msgspec.field(default_factory=set)
+    symbols: set[tuple[str, str]] = msgspec.field(default_factory=set)
+    exports: dict[tuple[str, str], tuple[str, str]] = msgspec.field(
+        default_factory=dict
+    )
+    bases: list[tuple[str, tuple[str, ...]]] = msgspec.field(default_factory=list)
+    has_kernel: bool = False
+
+
 class _TreeIndex:
     """Cached cross-file runtime import, re-export, class-hierarchy, and call index."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, file_cache=None) -> None:
         self.root = root
+        self._file_cache = file_cache if file_cache is not None else {}
+        self._incomplete = False
         self.imported_modules: set[str] = set()
         self.module_importers: dict[str, set[str]] = defaultdict(set)
         self.any_importers: dict[str, set[str]] = defaultdict(set)
@@ -593,19 +614,51 @@ class _TreeIndex:
         if rel.startswith(("test/", "tests/", "srt/live_update/")):
             return
         try:
-            raw = py_file.read_text(encoding="utf-8")
-            tree = ast.parse(raw)
-        except Exception:
+            data = py_file.read_bytes()
+            digest = hashlib.sha256(data).digest()
+            entry = self._file_cache.get(rel)
+            if entry is not None and entry[0] == digest:
+                facts = entry[1]
+            else:
+                facts = self._parse_file(rel, data.decode("utf-8"))
+                self._file_cache[rel] = (digest, facts)
+        except OSError:
+            self._incomplete = True
             return
+        except (SyntaxError, UnicodeError):
+            return
+
+        self.file_called_attrs[rel] = facts.called
+        if facts.weight_calls:
+            self.weight_called_names[rel] = facts.weight_calls
+        if facts.has_kernel:
+            self.file_has_kernel_dec.add(rel)
+        if facts.bases:
+            self.file_class_bases[rel] = facts.bases
+        for header in facts.headers:
+            self.native_header_importers[header].add(rel)
+        for name in facts.modules:
+            self.module_importers[name].add(rel)
+        for name in facts.imports:
+            self.any_importers[name].add(rel)
+        self.imported_modules.update(facts.imports)
+        for symbol in facts.symbols:
+            self.explicit_symbol_importers[symbol].add(rel)
+        self.reexports.update(facts.exports)
+
+    @staticmethod
+    def _parse_file(rel: str, raw: str) -> _FileFacts:
+        tree = ast.parse(raw)
+        facts = _FileFacts()
         cur_mod = _module_dotted(rel)
-        attrs = self.file_called_attrs[rel]
+        attrs = facts.called
         is_w_file = rel.startswith("srt/model_loader/") or rel.endswith(
             "_weight_loader.py"
         )
         if not is_w_file and any(k in raw for k in _WEIGHT_FUNC_KEYWORDS):
             w_syms, _ = _extract_file_weight_and_init_callees(raw)
             if w_syms:
-                self.weight_called_names[rel] = w_syms
+                facts.weight_calls = w_syms
         local_imp_alias: dict[str, set[str]] = defaultdict(set)
         for sub in _walk_runtime_ast(tree):
             if isinstance(sub, ast.ImportFrom):
@@ -615,7 +668,7 @@ class _TreeIndex:
             elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                 sval = sub.value
                 if sval.endswith((".cuh", ".cu", ".cc", ".cpp", ".h", ".hpp")):
-                    self.native_header_importers[Path(sval).name].add(rel)
+                    facts.headers.add(Path(sval).name)
         cls_entries: list[tuple[str, tuple[str, ...]]] = []
         for node in _walk_runtime_ast(tree):
             if isinstance(node, ast.ClassDef):
@@ -639,40 +692,37 @@ class _TreeIndex:
                         k in dstr
                         for k in ("triton.jit", "cute.kernel", "cute.jit", "flydsl")
                     ):
-                        self.file_has_kernel_dec.add(rel)
+                        facts.has_kernel = True
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.startswith("sglang."):
                         submod = alias.name[len("sglang.") :]
-                        self.imported_modules.add(submod)
-                        self.module_importers[submod].add(rel)
-                        self.any_importers[submod].add(rel)
+                        facts.imports.add(submod)
+                        facts.modules.add(submod)
             elif isinstance(node, ast.ImportFrom):
                 submod = _resolve_import_from(rel, node.level, node.module)
                 if submod:
-                    self.imported_modules.add(submod)
-                    self.any_importers[submod].add(rel)
+                    facts.imports.add(submod)
                     for alias in node.names:
                         if alias.name == "*":
-                            self.module_importers[submod].add(rel)
+                            facts.modules.add(submod)
                             continue
                         bound = alias.asname or alias.name
                         full_sub = f"{submod}.{alias.name}"
-                        self.imported_modules.add(full_sub)
-                        self.module_importers[full_sub].add(rel)
-                        self.any_importers[full_sub].add(rel)
-                        self.explicit_symbol_importers[(submod, alias.name)].add(rel)
-                        self.reexports[(cur_mod, bound)] = (submod, alias.name)
+                        facts.imports.add(full_sub)
+                        facts.modules.add(full_sub)
+                        facts.symbols.add((submod, alias.name))
+                        facts.exports[(cur_mod, bound)] = (submod, alias.name)
             elif isinstance(node, ast.Attribute):
                 attrs.add(node.attr)
                 if is_w_file:
-                    self.weight_called_names[rel].add(node.attr)
+                    facts.weight_calls.add(node.attr)
             elif isinstance(node, ast.Name):
                 attrs.add(node.id)
                 if is_w_file:
-                    self.weight_called_names[rel].add(node.id)
-        if cls_entries:
-            self.file_class_bases[rel] = cls_entries
+                    facts.weight_calls.add(node.id)
+        facts.bases = cls_entries
+        return facts
 
     def _propagate_reexports(self) -> None:
         for (exporter_mod, bound_sym), (orig_mod, orig_sym) in list(
@@ -793,7 +843,9 @@ def _get_tree_index(source_tree: Optional[SourceTree]) -> Optional[_TreeIndex]:
         and len(cached.file_called_attrs) > 64
     ):
         return cached
-    built = _TreeIndex(root_path)
+    built = _TreeIndex(root_path, getattr(source_tree, "_file_index_cache", None))
+    if built._incomplete:
+        return None
     try:
         setattr(source_tree, "_cached_tree_index", built)
     except Exception:
@@ -894,6 +946,7 @@ def plan(
     _ipc_attach_keys = (
         "srt/weight_cache/ipc_loader.py::WeightCacheModelLoader.load_model",
         "srt/weight_cache/ipc_loader.py::IpcModelLoader.load_model",
+        "srt/weight_cache/daemon_loader.py::CacheDaemonLoader.load_model",
         "srt/weight_cache/snapshot_loader.py::SnapshotLoader.load_model",
     )
     complete_wd_ranks = {
@@ -1542,7 +1595,7 @@ def plan(
                         for r_q in sorted(boundary_roots)
                     ]
                     if all(root_obs_list):
-                        merged_obs: dict[Stage, tuple[Any, ...]] = {}
+                        merged_obs: dict[Stage, tuple[str, ...]] = {}
                         for ro in root_obs_list:
                             merged_obs.update(ro)
                         obs = merged_obs

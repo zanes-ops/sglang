@@ -194,6 +194,7 @@ class WarmRestartCoordinator:
             port_args=new_port_args,
             run_detokenizer_process_func=self._handles.run_detokenizer_process_fn,
         )
+        sched_res.detokenizer_procs = list(detok_procs)
         for dp in detok_procs:
             dp_pid = getattr(dp, "pid", 0) or 0
             if dp_pid > 0:

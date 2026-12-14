@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import msgspec
@@ -460,28 +463,30 @@ def _compile_staged_manifest(
         / f"build-{build_key}"
     )
     scope.mkdir(parents=True, exist_ok=True)
-
-    published = jit_cache.find_prebuilt(
-        scope=scope, module_name=rebased_spec.module_name
-    )
-    if published is None:
-        staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=str(scope)))
-        try:
-            _ = jit_ninja.build(
-                spec=rebased_spec, build_dir=staging, build_file=build_file
-            )
-            deps = jit_ninja.scan_dependencies(staging)
-            published = jit_cache.commit_build(
-                rebased_spec,
-                scope=scope,
-                staging=staging,
-                dependencies=deps,
-            )
-        finally:
-            if staging.exists():
-                import shutil
-
-                shutil.rmtree(staging, ignore_errors=True)
+    lock_fd = os.open(scope / ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        published = jit_cache.find_prebuilt(
+            scope=scope, module_name=rebased_spec.module_name
+        )
+        if published is None:
+            staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=str(scope)))
+            try:
+                _ = jit_ninja.build(
+                    spec=rebased_spec, build_dir=staging, build_file=build_file
+                )
+                deps = jit_ninja.scan_dependencies(staging)
+                published = jit_cache.commit_build(
+                    rebased_spec,
+                    scope=scope,
+                    staging=staging,
+                    dependencies=deps,
+                )
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+    finally:
+        os.close(lock_fd)
 
     if published is None or not published.is_file():
         raise RuntimeError(
@@ -532,6 +537,7 @@ class CudaJitKernelAdapter(KernelAdapter):
         module_loader: Optional[Callable[[str], Any]] = None,
         max_live_reloads: int = MAX_LIVE_RELOADS,
         compiler_timeout_s: float = 300.0,
+        max_compile_workers: int = 4,
     ) -> None:
         self._artifact_root = (
             Path(artifact_root)
@@ -542,6 +548,7 @@ class CudaJitKernelAdapter(KernelAdapter):
         self._module_loader = module_loader
         self._max_live_reloads = max_live_reloads
         self._compiler_timeout_s = compiler_timeout_s
+        self._max_compile_workers = max(1, int(max_compile_workers))
 
     def _resolve_live_jit_root(self) -> Path:
         if self._live_jit_root is not None:
@@ -605,13 +612,46 @@ class CudaJitKernelAdapter(KernelAdapter):
 
         live_jit_root = self._resolve_live_jit_root()
         self._artifact_root.mkdir(parents=True, exist_ok=True)
-        builds: list[KernelBuild] = []
+        ordered_sids = sorted(affected_sids)
+        try:
+            avail_cpus = max(1, len(os.sched_getaffinity(0)))
+        except (AttributeError, OSError):
+            avail_cpus = max(1, os.cpu_count() or 1)
+        workers = max(1, min(self._max_compile_workers, avail_cpus, len(ordered_sids)))
+        per_child_jobs = max(1, min(4, avail_cpus // workers))
+        deadline = time.monotonic() + self._compiler_timeout_s
+        cancel_ev = threading.Event()
+        procs_lock = threading.Lock()
+        active_procs: set[subprocess.Popen[str]] = set()
+        staged_root_s = str(Path(staged_tree.root).resolve())
+        live_root_s = str(live_jit_root)
+        art_root_s = str(self._artifact_root.resolve())
 
-        for sid in sorted(affected_sids):
+        def _kill_proc_group(p: subprocess.Popen[str]) -> None:
+            # Always signal the whole process group even if the leader exited,
+            # so nvcc/ninja descendants never orphan or hold stdout/stderr pipes.
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+        def _cancel_all() -> None:
+            cancel_ev.set()
+            with procs_lock:
+                procs = list(active_procs)
+            for p in procs:
+                _kill_proc_group(p)
+
+        def _compile_one(sid: str) -> KernelBuild:
+            if cancel_ev.is_set():
+                raise RuntimeError(f"CUDA JIT compile cancelled for {sid}")
             _, mpath = manifests[sid]
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = ""
-            env.setdefault("MAX_JOBS", "4")
+            env["MAX_JOBS"] = str(per_child_jobs)
             cmd = [
                 sys.executable,
                 "-m",
@@ -619,31 +659,47 @@ class CudaJitKernelAdapter(KernelAdapter):
                 "--manifest",
                 str(mpath),
                 "--staged-root",
-                str(Path(staged_tree.root).resolve()),
+                staged_root_s,
                 "--live-jit-root",
-                str(live_jit_root),
+                live_root_s,
                 "--artifact-root",
-                str(self._artifact_root.resolve()),
+                art_root_s,
             ]
-            child = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            with procs_lock:
+                if cancel_ev.is_set():
+                    raise RuntimeError(f"CUDA JIT compile cancelled for {sid}")
+                if deadline - time.monotonic() <= 0:
+                    raise RuntimeError(
+                        f"CUDA JIT aside compile timed out for {sid} after {self._compiler_timeout_s}s"
+                    )
+                child = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                active_procs.add(child)
             try:
-                out_s, err_s = child.communicate(timeout=self._compiler_timeout_s)
+                rem = max(0.0, deadline - time.monotonic())
+                out_s, err_s = child.communicate(timeout=rem)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except OSError:
-                    child.kill()
+                _kill_proc_group(child)
                 child.wait()
                 raise RuntimeError(
                     f"CUDA JIT aside compile timed out for {sid} after {self._compiler_timeout_s}s"
                 )
+            except BaseException:
+                _kill_proc_group(child)
+                child.wait()
+                raise
+            finally:
+                with procs_lock:
+                    active_procs.discard(child)
+
+            if cancel_ev.is_set():
+                raise RuntimeError(f"CUDA JIT compile cancelled for {sid}")
             if child.returncode != 0:
                 tail = (err_s or out_s or "")[-2000:]
                 raise RuntimeError(
@@ -668,16 +724,36 @@ class CudaJitKernelAdapter(KernelAdapter):
                 raise RuntimeError(
                     f"CUDA JIT staged artifact integrity verification failed for {sid}: {so_p}"
                 )
-            builds.append(
-                KernelBuild(
-                    name=f"{CUDA_JIT_FAMILY}:{sid}",
-                    path=str(so_p.resolve()),
-                    digest=result["digest"],
-                    family=CUDA_JIT_FAMILY,
-                    is_baseline=False,
-                )
+            return KernelBuild(
+                name=f"{CUDA_JIT_FAMILY}:{sid}",
+                path=str(so_p.resolve()),
+                digest=result["digest"],
+                family=CUDA_JIT_FAMILY,
+                is_baseline=False,
             )
-        return builds
+
+        if workers == 1:
+            return [_compile_one(sid) for sid in ordered_sids]
+
+        results_by_sid: dict[str, KernelBuild] = {}
+        first_err: Optional[BaseException] = None
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                futs = {pool.submit(_compile_one, sid): sid for sid in ordered_sids}
+                for fut in as_completed(futs):
+                    sid = futs[fut]
+                    try:
+                        results_by_sid[sid] = fut.result()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                            _cancel_all()
+            except BaseException:
+                _cancel_all()
+                raise
+        if first_err is not None:
+            raise first_err
+        return [results_by_sid[sid] for sid in ordered_sids]
 
     def activate(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
         mine = [b for b in builds if b.family == CUDA_JIT_FAMILY]

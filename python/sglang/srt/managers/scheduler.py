@@ -184,6 +184,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    LiveUpdateWorkerReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -775,6 +776,7 @@ class Scheduler(
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
+        self.maybe_init_live_update()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -2085,6 +2087,7 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
+                (LiveUpdateWorkerReqInput, self.handle_live_update_step),
                 (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
@@ -2451,10 +2454,22 @@ class Scheduler(
             received_reqs, stop_at_pause=stop_at_pause
         )
 
+        adapter = getattr(self, "live_update_adapter", None)
+        if adapter is not None and not adapter.closed and adapter.held:
+            recv_reqs = adapter.held + list(recv_reqs)
+            adapter.held = []
+
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+        if adapter is not None and recv_reqs:
+            recv_reqs = adapter.filter_requests(recv_reqs)
         self.process_input_requests(recv_reqs)
+        if adapter is not None and adapter.reenter:
+            from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry
+
+            adapter.reenter = False
+            raise LiveUpdateLoopReentry()
         return received_reqs
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
@@ -2713,6 +2728,16 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
+
+    def maybe_init_live_update(self) -> None:
+        self.live_update_updater = None
+        self.live_update_adapter = None
+        if get_exec().features.enable_live_update:
+            from sglang.srt.live_update.worker import init_rank
+
+            self.live_update_adapter, self.live_update_updater = init_rank(
+                self, get_parallel().tp_rank
+            )
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
@@ -7374,6 +7399,19 @@ class Scheduler(
                     comp, "disaggregation_mode", self.disaggregation_mode
                 )
 
+    def handle_live_update_step(self, recv_req: LiveUpdateWorkerReqInput):
+        from sglang.srt.live_update.manager import handle_scheduler_live_update_step
+
+        if recv_req.step == "detokenizer_snapshot":
+            self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
+            return None
+        return handle_scheduler_live_update_step(
+            self.live_update_updater,
+            recv_req,
+            tp_rank=get_parallel().tp_rank,
+            all_gather=control_request_all_gather_object,
+        )
+
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
         action = recv_req.action
         if action == ExpertDistributionReqType.START_RECORD:
@@ -7482,6 +7520,10 @@ def dispatch_event_loop(scheduler: Scheduler):
             scheduler,
             _dispatch_event_loop_once,
         )
+    if getattr(scheduler, "live_update_adapter", None) is not None:
+        from sglang.srt.live_update.worker import run_loop
+
+        return run_loop(scheduler, _dispatch_event_loop_once)
     return _dispatch_event_loop_once(scheduler)
 
 

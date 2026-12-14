@@ -596,5 +596,6 @@ POSITIONAL_FIELD_ORDER = (
     "inkling2_loop_share_cache",
     "inkling2_tool_call_author_name_mode",
     "remote_instance_weight_loader_seed_transports",
+    "enable_live_update",
 )
 # fmt: on

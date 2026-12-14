@@ -157,6 +157,7 @@ from sglang.srt.managers.io_struct import (
     GetWeightsByNameReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsUpdateGroupReqInput,
+    LiveUpdateReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     OpenSessionReqInput,
@@ -326,6 +327,12 @@ async def lifespan(fast_api_app: FastAPI):
         worker_id = os.getpid()
         warmup_thread_kwargs = _multi_tokenizer_warmup_kwargs(server_args, worker_id)
         thread_label = f"MultiTokenizer-{worker_id}"
+
+    if (
+        getattr(_global_state.tokenizer_manager, "live_update_admission", None)
+        is not None
+    ):
+        _global_state.tokenizer_manager.auto_create_handle_loop()
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
@@ -923,6 +930,11 @@ async def server_info(request: Request):
     ] = await _global_state.tokenizer_manager.get_internal_state()
 
     server_args = _global_state.tokenizer_manager.server_args
+    extra_info: Dict[str, Any] = {}
+    if server_args.enable_live_update:
+        extra_info["live_update"] = (
+            _global_state.tokenizer_manager.get_live_update_status()
+        )
 
     return msgspec_to_builtins(
         redact_watermark_secrets(
@@ -934,6 +946,7 @@ async def server_info(request: Request):
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                **extra_info,
             }
         )
     )
@@ -1761,6 +1774,23 @@ async def pd_role_switch(
         msgspec_to_builtins(result),
         status_code=HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST,
     )
+
+
+@app.api_route("/live_update", methods=["POST"])
+async def live_update(obj: Annotated[LiveUpdateReqInput, Body()], request: Request):
+    """Check, prepare, commit, roll back, or warm-restart a live code update (#55337).
+    Requires --enable-live-update and --admin-api-key."""
+    try:
+        result = await _global_state.tokenizer_manager.live_update(obj, request)
+    except Exception as e:
+        return _create_error_response(e)
+    if result.success:
+        status_code = HTTPStatus.OK
+    elif result.error_code == "not_implemented":
+        status_code = HTTPStatus.NOT_IMPLEMENTED
+    else:
+        status_code = HTTPStatus.BAD_REQUEST
+    return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
 @app.api_route("/load_lora_adapter", methods=["POST"])
@@ -3388,6 +3418,14 @@ def launch_server(
     """
     reserved_socket = _reserve_http_socket(server_args)
     try:
+        if server_args.enable_live_update:
+            from sglang.srt.live_update.host import (
+                prepare_source_tree,
+                wire_http_server,
+            )
+
+            source_tree = prepare_source_tree()
+
         # Launch subprocesses
         (
             tokenizer_manager,
@@ -3438,6 +3476,24 @@ def launch_server(
                 else:
                     scheduler_init_result.block_until_scheduler_exits()
         else:
+            if server_args.enable_live_update:
+                launch_callback = wire_http_server(
+                    tree=source_tree.result(),
+                    app=app,
+                    server_args=server_args,
+                    tokenizer=tokenizer_manager,
+                    template=template_manager,
+                    ports=port_args,
+                    group=scheduler_init_result,
+                    watchdog=subprocess_watchdog,
+                    daemons=_weight_cache_daemon_procs,
+                    scheduler_target=run_scheduler_process_func,
+                    detokenizer_target=run_detokenizer_process_func,
+                    publish_info=lambda info: setattr(
+                        get_global_state(), "scheduler_info", info
+                    ),
+                    launch_callback=launch_callback,
+                )
             _setup_and_run_http_server(
                 server_args,
                 tokenizer_manager,

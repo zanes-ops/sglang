@@ -101,6 +101,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_live_update,
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
@@ -127,6 +128,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
+        run_hook(validate_live_update, server_args)
         return
 
     from sglang.srt.arg_groups.model_path_hook import (
@@ -410,5 +412,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+    run_hook(validate_live_update, server_args)
 
     server_args._resolution_finished = True

@@ -159,8 +159,14 @@ class _StagedIndexOverlay:
         return self._local.pop(key, default)
 
 
-# One signature per path, including the stat key for hardlinked staging files.
-_SignatureCache = dict[str, tuple[tuple[int, int, int, int], bytes, bytes]]
+# One signature per path: (stat_key, raw_sha, optional_sem_sig).
+# sem_sig is computed lazily for weight/forward digests and reused whenever
+# raw_sha matches, so os.link()/os.unlink() ctime bumps during staging never
+# re-trigger AST parsing across unchanged files while st_ctime_ns still catches
+# same-mtime same-size in-place overwrites.
+_SignatureCache = dict[
+    str, tuple[tuple[int, int, int, int], bytes, Optional[bytes]]
+]
 
 
 class SourceTree:
@@ -288,18 +294,29 @@ class SourceTree:
         entries.sort(key=lambda item: item[0])
         return entries
 
-    def _file_signatures(self, rel: str, fp: Path) -> tuple[int, bytes, bytes]:
+    def _file_signatures(
+        self, rel: str, fp: Path, *, need_sem: bool = False
+    ) -> tuple[int, bytes, Optional[bytes]]:
         st = fp.stat()
         key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         cached = self._sig_cache.get(rel)
-        if cached is not None and cached[0] == key:
+        if (
+            cached is not None
+            and cached[0] == key
+            and (not need_sem or cached[2] is not None)
+        ):
             return st.st_size, cached[1], cached[2]
         data = fp.read_bytes()
         raw_sha = hashlib.sha256(data).digest()
-        if rel.endswith(".py"):
-            sem_sig = _normalized_python_digest(data)
-        else:
-            sem_sig = b"bin:" + raw_sha
+        sem_sig: Optional[bytes] = (
+            cached[2] if cached is not None and cached[1] == raw_sha else None
+        )
+        if need_sem and sem_sig is None:
+            sem_sig = (
+                _normalized_python_digest(data)
+                if rel.endswith(".py")
+                else b"bin:" + raw_sha
+            )
         self._sig_cache[rel] = (key, raw_sha, sem_sig)
         return len(data), raw_sha, sem_sig
 
@@ -308,7 +325,7 @@ class SourceTree:
         h = hashlib.sha256()
         h.update(b"sglang-source-tree-v1\n")
         for rel, fp in self._iter_tracked_files():
-            size, raw_sha, _ = self._file_signatures(rel, fp)
+            size, raw_sha, _ = self._file_signatures(rel, fp, need_sem=False)
             h.update(f"{len(rel)}:{rel}:{size}:".encode("utf-8"))
             h.update(raw_sha)
             h.update(b"\n")
@@ -326,7 +343,8 @@ class SourceTree:
         for rel, fp in self._iter_tracked_files():
             if not rel.startswith(WEIGHT_BOUNDARY_PREFIXES):
                 continue
-            _, _, sem_sig = self._file_signatures(rel, fp)
+            _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
+            assert sem_sig is not None
             h.update(f"{len(rel)}:{rel}:".encode("utf-8"))
             h.update(sem_sig)
             h.update(b"\n")
@@ -339,7 +357,8 @@ class SourceTree:
         for rel, fp in self._iter_tracked_files():
             if not rel.startswith(FORWARD_BOUNDARY_PREFIXES):
                 continue
-            _, _, sem_sig = self._file_signatures(rel, fp)
+            _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
+            assert sem_sig is not None
             h.update(f"{len(rel)}:{rel}:".encode("utf-8"))
             h.update(sem_sig)
             h.update(b"\n")
@@ -398,6 +417,7 @@ class SourceTree:
                 sig_cache=self._sig_cache,
             )
             shared_keys = frozenset(self._sig_cache) - set(normalized)
+            staged._sig_cache = _StagedIndexOverlay(self._sig_cache, shared_keys)
             staged._file_index_cache = _StagedIndexOverlay(
                 self._file_index_cache, shared_keys
             )

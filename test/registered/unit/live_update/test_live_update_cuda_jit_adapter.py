@@ -12,6 +12,9 @@ from sglang.srt.live_update.kernels import KernelBuild
 from sglang.srt.live_update.plan import FileChange, Level
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.source_tree import SourceTree
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _write_manifest(td: Path, mf: cj.JitManifest) -> tuple[str, Path]:
@@ -332,3 +335,7 @@ def test_cuda_jit_proxy_atomic_swap_rollback_and_reload_cap() -> None:
                 ad.activate([kb_d])
     finally:
         cj._RUNTIME = prev_rt
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -274,6 +274,8 @@ def prepare_source_tree():
     def scan():
         tree = SourceTree(os.environ["SGLANG_LIVE_UPDATE_PKG_ROOT"])
         tree.digest()
+        tree.weight_digest()
+        tree.forward_digest()
         # Keep only per-file facts. Each candidate computes its own import graph.
         _TreeIndex(Path(tree.root), tree._file_index_cache)
         return tree
@@ -375,10 +377,17 @@ def wire_http_server(
         and graph.decode.backend in (Backend.FULL, Backend.DISABLED)
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
     )
+    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
     manager = LiveUpdateManager(
         source_tree=tree,
         supervisor=supervisor,
-        kernels=(TritonKernelAdapter(),),
+        kernels=(
+            TritonKernelAdapter(),
+            CudaJitKernelAdapter(
+                artifact_root=Path(tree.root).parent / "cuda_jit_artifacts"
+            ),
+        ),
         allow_live_runtime=True,
         backend_certified=can_rebuild,
     )

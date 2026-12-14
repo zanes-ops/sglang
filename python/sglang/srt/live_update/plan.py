@@ -1118,12 +1118,14 @@ def plan(
 
         # Non-Python package files (.cuh, .cu, .json, .so, etc.)
         if not p.endswith(".py"):
+            fams = _matching_kernel_families(p, kernels)
+            is_cuda_jit_owned = "cuda_jit" in fams and not p.startswith("kernels/aot/")
             if p.startswith(("kernels/", "jit_kernel/", "srt/")) and not p.startswith(
                 _PARENT_HTTP_PREFIXES + _DETOK_PREFIXES
             ):
                 invalidate_archive = True
                 native_weight_dep = has_unattested_ipc_rank
-                if not native_weight_dep:
+                if not native_weight_dep and not is_cuda_jit_owned:
                     hdr_name = Path(p).name
                     hdr_stem = Path(p).stem
                     # 1) Direct Stage.WEIGHTS key matching stem (e.g. wrapper function named after header)
@@ -1164,8 +1166,7 @@ def plan(
                 if native_weight_dep:
                     reload_weights = True
                     level = _max_level(level, Level.WEIGHT)
-            fams = _matching_kernel_families(p, kernels)
-            if "cuda_jit" in fams and not p.startswith("kernels/aot/"):
+            if is_cuda_jit_owned:
                 # Provenance-driven fail-closed CUDA JIT admission across ALL process roles.
                 from sglang.srt.live_update.cuda_jit_adapter import (
                     load_manifest as _load_cuda_manifest,

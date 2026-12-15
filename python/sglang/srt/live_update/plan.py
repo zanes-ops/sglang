@@ -82,6 +82,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     reenter_event_loop: bool = False
     refused: tuple[str, ...] = ()
     stale: tuple[str, ...] = ()
+    graph_stash_op: str = ""
 
 
 # Subsystem ownership boundaries relative to python/sglang/

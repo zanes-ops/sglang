@@ -39,7 +39,7 @@ from sglang.srt.live_update.kernels import (
     validate_kernel_builds,
 )
 from sglang.srt.live_update.plan import FileChange, Level, Plan
-from sglang.srt.live_update.recorder import ProcessRole, StageRecord
+from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry, RankScheduler
 from sglang.srt.live_update.source_tree import (
     SourceTree,
@@ -97,6 +97,8 @@ class RankStepReply(msgspec.Struct, frozen=True, kw_only=True):
     error: str = ""
     record: Optional[StageRecord] = None
     previous_kernels: tuple[KernelBuild, ...] = ()
+    can_stash_graph: bool = False
+    stashed_graph_epoch: str = ""
 
 
 class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
@@ -280,6 +282,8 @@ class RankUpdater:
         error: str = "",
         record: Optional[StageRecord] = None,
         previous_kernels: tuple[KernelBuild, ...] = (),
+        can_stash_graph: bool = False,
+        stashed_graph_epoch: str = "",
     ) -> RankStepReply:
         return RankStepReply(
             rank=self._rank,
@@ -293,6 +297,8 @@ class RankUpdater:
             error=error,
             record=record,
             previous_kernels=previous_kernels,
+            can_stash_graph=can_stash_graph,
+            stashed_graph_epoch=stashed_graph_epoch,
         )
 
     def _require_tx(self, tx_id: str, expected_state: str) -> _RankTx:
@@ -372,7 +378,16 @@ class RankUpdater:
                     coverage_complete=False,
                 )
             self._tx = _RankTx(tx_id)
-            return self._reply(tx_id, RankStep.QUIESCE, record=rec)
+            can_stash_fn = getattr(self._scheduler, "can_stash_cuda_graphs", None)
+            can_stash = bool(can_stash_fn()) if callable(can_stash_fn) else False
+            stashed_ep = str(getattr(self._scheduler, "stashed_graph_epoch", "") or "")
+            return self._reply(
+                tx_id,
+                RankStep.QUIESCE,
+                record=rec,
+                can_stash_graph=can_stash,
+                stashed_graph_epoch=stashed_ep,
+            )
         except Exception:
             self._scheduler.set_live_update_gate(False)
             self._tx = None
@@ -435,11 +450,32 @@ class RankUpdater:
         ctx.reenter_event_loop = bool(plan.reenter_event_loop)
 
         if plan.level == Level.MODEL_FORWARD:
-            ctx.baseline_sig = self._teardown_fn(
-                scheduler=self._scheduler,
-                invalidate_archive=plan.invalidate_graph_archive,
-                release_graphs=True,
-            )
+            stash_op = plan.graph_stash_op
+            if stash_op.startswith("stash|") and callable(
+                getattr(self._scheduler, "stash_cuda_graphs", None)
+            ):
+                _, prev_ep, _ = stash_op.split("|", 2)
+                ctx.baseline_sig = self._scheduler.capture_model_signature()
+                if plan.invalidate_graph_archive:
+                    self._scheduler.invalidate_cuda_graph_archive()
+                # Stash BEFORE clearing LRU caches so stash_cuda_graphs pins any
+                # graph-referenced @lru_cache CUDA tensors before eviction.
+                self._scheduler.stash_cuda_graphs(prev_ep, ctx.baseline_sig)
+                _stages_mod.clear_sglang_lru_caches()
+            elif stash_op.startswith("restore|") and callable(
+                getattr(self._scheduler, "restore_stashed_cuda_graphs", None)
+            ):
+                ctx.baseline_sig = self._scheduler.capture_model_signature()
+                _stages_mod.clear_sglang_lru_caches()
+                if plan.invalidate_graph_archive:
+                    self._scheduler.invalidate_cuda_graph_archive()
+                self._scheduler.release_cuda_graphs(evict_stash=False)
+            else:
+                ctx.baseline_sig = self._teardown_fn(
+                    scheduler=self._scheduler,
+                    invalidate_archive=plan.invalidate_graph_archive,
+                    release_graphs=True,
+                )
         else:
             # Active CUDA graphs remain live on RUNTIME/SWAP_ONLY; leave any
             # @lru_cache holding CUDA tensors intact instead of reallocating/leaking.
@@ -485,12 +521,45 @@ class RankUpdater:
         ctx = self._require_tx(tx_id, "swapped")
         ctx.state = "rebuilding"
         if plan.level == Level.MODEL_FORWARD:
-            self._rebuild_fn(
-                scheduler=self._scheduler,
-                rerun=plan.rerun,
-                baseline_signature=ctx.baseline_sig,
-                resets=self._resets,
-            )
+            stash_op = plan.graph_stash_op
+            if stash_op.startswith("restore|") and callable(
+                getattr(self._scheduler, "restore_stashed_cuda_graphs", None)
+            ):
+                _, target_ep = stash_op.split("|", 1)
+                _stages_mod.clear_sglang_lru_caches()
+                orig_sig = self._scheduler.restore_stashed_cuda_graphs(target_ep)
+                self._scheduler.verify_model_signature(orig_sig)
+                self._scheduler.verify_model_signature(ctx.baseline_sig)
+            elif stash_op.startswith("stash|") and callable(
+                getattr(self._scheduler, "stash_cuda_graphs", None)
+            ):
+                _, _, new_ep = stash_op.split("|", 2)
+                # Always build a fresh AttentionBackend so B's graph metadata
+                # never overwrites the stashed A backend's device buffers.
+                try:
+                    self._rebuild_fn(
+                        scheduler=self._scheduler,
+                        rerun=(Stage.BACKENDS, Stage.GRAPHS),
+                        baseline_signature=ctx.baseline_sig,
+                        resets=self._resets,
+                    )
+                except Exception:
+                    evict_fn = getattr(
+                        self._scheduler, "evict_stashed_cuda_graphs", None
+                    )
+                    if callable(evict_fn):
+                        evict_fn()
+                    raise
+                self._scheduler.current_graph_epoch = new_ep
+            else:
+                self._rebuild_fn(
+                    scheduler=self._scheduler,
+                    rerun=plan.rerun,
+                    baseline_signature=ctx.baseline_sig,
+                    resets=self._resets,
+                )
+                if hasattr(self._scheduler, "current_graph_epoch"):
+                    self._scheduler.current_graph_epoch = f"tx_{tx_id}"
         else:
             self._scheduler.verify_model_signature(ctx.baseline_sig)
 
@@ -535,6 +604,12 @@ class RankUpdater:
                 except Exception as exc:
                     errs.append(f"swap_undo: {exc}")
             self._tx = None
+        evict_fn = getattr(self._scheduler, "evict_stashed_cuda_graphs", None)
+        if callable(evict_fn):
+            try:
+                evict_fn()
+            except Exception as exc:
+                errs.append(f"graph_stash_evict: {exc}")
         return self._reply(tx_id, RankStep.UNDO, ok=not errs, error="; ".join(errs))
 
 
@@ -554,6 +629,8 @@ class _CommittedEntry(msgspec.Struct, frozen=True, kw_only=True):
     previous_kernels: tuple[KernelBuild, ...] = ()
     activated_names: tuple[str, ...] = ()
     loaded_kernels: tuple[str, ...] = ()
+    prev_graph_epoch: str = ""
+    new_graph_epoch: str = ""
 
 
 class LiveUpdateManager:
@@ -589,6 +666,8 @@ class LiveUpdateManager:
         self._pending: Optional[_PendingBundle] = None
         self._history: deque[_CommittedEntry] = deque(maxlen=_ROLLBACK_LIMIT)
         self._active_kernels: dict[str, KernelBuild] = {}
+        self._graph_epoch: str = "boot"
+        self._last_quiesce_replies: list[RankStepReply] = []
         self._updates = 0
         self._last_error = ""
         self._published_status = self._build_status()
@@ -1247,6 +1326,7 @@ class LiveUpdateManager:
         if tree_ok and sup_ok:
             if reload_w:
                 self._weights_tainted = False
+            self._graph_epoch = "boot"
             self._publish_state(EngineState.SERVING)
             msg = f"failed after release; recovered on {target}: {error}"
         else:
@@ -1327,6 +1407,7 @@ class LiveUpdateManager:
         on_fail_cleanup: Callable[[bool], None],
     ) -> Optional[LiveUpdateReply]:
         tq = time.monotonic()
+        self._last_quiesce_replies = []
         q_ok, q_replies, q_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
             tx_id=tx_id,
@@ -1334,6 +1415,8 @@ class LiveUpdateManager:
             budget=budget,
         )
         timings["quiesce"] = round(time.monotonic() - tq, 4)
+        if q_ok:
+            self._last_quiesce_replies = list(q_replies)
         if not q_ok:
             failed = [r for r in q_replies if not r.ok]
             only_busy = (
@@ -1646,6 +1729,22 @@ class LiveUpdateManager:
                 raise RuntimeError("Committed tree digest mismatch")
             return undo_b, new_d
 
+        prev_ep = self._graph_epoch
+        new_ep = (
+            f"tx_{prep.tx_id}"
+            if prep.plan.level == Level.MODEL_FORWARD
+            else prev_ep
+        )
+        exec_plan = prep.plan
+        if (
+            prep.plan.level == Level.MODEL_FORWARD
+            and self._last_quiesce_replies
+            and all(r.can_stash_graph for r in self._last_quiesce_replies)
+        ):
+            exec_plan = msgspec.structs.replace(
+                prep.plan, graph_stash_op=f"stash|{prev_ep}|{new_ep}"
+            )
+
         def _finalize_commit(
             undo_b: dict[str, Optional[bytes]],
             new_d: str,
@@ -1655,6 +1754,7 @@ class LiveUpdateManager:
                 self._active_kernels[kb.name] = kb
             self._last_good_w = prep.weight_digest
             self._last_good_f = prep.forward_digest
+            self._graph_epoch = new_ep
             self._updates += 1
             self._history.append(
                 _CommittedEntry(
@@ -1664,6 +1764,8 @@ class LiveUpdateManager:
                     previous_kernels=prev_kernels,
                     activated_names=tuple(kb.name for kb in prep.kernel_builds),
                     loaded_kernels=prep.loaded_kernels,
+                    prev_graph_epoch=prev_ep,
+                    new_graph_epoch=new_ep,
                 )
             )
             self._remember_tree(new_d, prep.base_digest, bundle.raw_patch)
@@ -1674,7 +1776,7 @@ class LiveUpdateManager:
                 tx_id=prep.tx_id,
                 old_files=bundle.old_files,
                 files=bundle.files,
-                plan=prep.plan,
+                plan=exec_plan,
                 kernel_builds=prep.kernel_builds,
                 write_tree_fn=_write_tree,
                 finalize_state_fn=_finalize_commit,
@@ -1847,6 +1949,21 @@ class LiveUpdateManager:
                 raise RuntimeError("Restored tree digest did not match previous commit")
             return undo_b, restored
 
+        target_ep = entry.prev_graph_epoch
+        can_fast_restore = (
+            rb_plan.level == Level.MODEL_FORWARD
+            and bool(target_ep)
+            and bool(self._last_quiesce_replies)
+            and all(
+                r.stashed_graph_epoch == target_ep for r in self._last_quiesce_replies
+            )
+        )
+        rb_exec_plan = (
+            msgspec.structs.replace(rb_plan, graph_stash_op=f"restore|{target_ep}")
+            if can_fast_restore
+            else rb_plan
+        )
+
         def _finalize_rb(
             _undo_b: dict[str, Optional[bytes]],
             restored: str,
@@ -1861,6 +1978,12 @@ class LiveUpdateManager:
             self._remember_tree(restored, active, norm_raw)
             self._last_good_w = cand_w
             self._last_good_f = cand_f
+            if rb_plan.level == Level.MODEL_FORWARD:
+                self._graph_epoch = (
+                    target_ep if can_fast_restore else f"tx_{rb_tx}"
+                )
+            elif target_ep:
+                self._graph_epoch = target_ep
             self._updates = max(0, self._updates - 1)
 
         b_err = self._run_four_step_barriers(
@@ -1868,7 +1991,7 @@ class LiveUpdateManager:
             tx_id=rb_tx,
             old_files=old_files,
             files=norm_text,
-            plan=rb_plan,
+            plan=rb_exec_plan,
             kernel_builds=entry.previous_kernels,
             write_tree_fn=_write_rb_tree,
             finalize_state_fn=_finalize_rb,
@@ -1955,6 +2078,7 @@ class LiveUpdateManager:
             deadline_s=budget.remaining(floor_s=15.0),
         )
         self._weights_tainted = False
+        self._graph_epoch = "boot"
         self._last_good_w = self._source_tree.weight_digest()
         self._last_good_f = self._source_tree.forward_digest()
         st = self._publish_state(EngineState.SERVING, last_error="")
@@ -2077,6 +2201,7 @@ class LiveUpdateManager:
             self._weights_tainted = False
         self._last_good_w = cand_w
         self._last_good_f = cand_f
+        self._graph_epoch = "boot"
         if not same_head:
             self._active_kernels.clear()
             self._history.clear()
@@ -2138,6 +2263,8 @@ def _decode_one_rank_payload(payload: Mapping[str, Any]) -> RankStepReply:
         error=str(payload.get("error", "")),
         record=rec,
         previous_kernels=prev_k,
+        can_stash_graph=bool(payload.get("can_stash_graph", False)),
+        stashed_graph_epoch=str(payload.get("stashed_graph_epoch", "") or ""),
     )
 
 

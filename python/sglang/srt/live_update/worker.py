@@ -36,6 +36,9 @@ class _StashedGraphBundle:
     capture_stream: Any
     pinned_triton_kernels: list[Any]
     pinned_lru_tensors: list[Any]
+    tms_slot: Optional[int] = None
+    tms_paused: bool = False
+    released_hbm_bytes: int = 0
 
 
 class SchedulerAdapter:
@@ -77,7 +80,13 @@ class SchedulerAdapter:
                 yield req
 
     def is_fully_idle(self):
-        return not self.held and self.scheduler.is_fully_idle()
+        return (
+            not self.held
+            and not getattr(
+                getattr(self.scheduler, "weight_updater", None), "offload_tags", None
+            )
+            and self.scheduler.is_fully_idle()
+        )
 
     def set_live_update_gate(self, closed):
         self.closed = closed
@@ -133,7 +142,12 @@ class SchedulerAdapter:
 
     def can_stash_cuda_graphs(self) -> bool:
         import torch
-        from sglang.srt.runtime_context import get_observability
+        from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+        from sglang.srt.model_executor.runner import get_global_graph_memory_pool
+        from sglang.srt.model_executor.runner_utils.pool import (
+            estimate_graph_pool_bytes,
+        )
+        from sglang.srt.runtime_context import get_observability, get_resources
         from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
         if get_foundry_adapter().enabled:
@@ -156,10 +170,72 @@ class SchedulerAdapter:
         if not has_graph:
             return False
         graph_bytes = self._estimate_graph_bytes()
-        reclaim_bytes = graph_bytes if self._stashed_graph is not None else 0
+        capture_budget = max(int(graph_bytes * 1.5) + (2 << 30), 4 << 30)
         free_bytes, _ = torch.cuda.mem_get_info()
-        needed_bytes = max(int(graph_bytes * 1.5) + (2 << 30), 4 << 30)
-        return (free_bytes + reclaim_bytes) >= needed_bytes
+        if get_resources().graph_tms_slot is None:
+            reclaim_bytes = graph_bytes if self._stashed_graph is not None else 0
+            return (free_bytes + reclaim_bytes) >= capture_budget
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_exec
+
+        if (
+            envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+            or get_exec().features.enable_decoder_swa_bounded_replay
+        ):
+            return False
+        if not bool(
+            getattr(
+                getattr(self.scheduler, "memory_saver_adapter", None), "enabled", False
+            )
+        ):
+            return False
+        pool_bytes = estimate_graph_pool_bytes(get_global_graph_memory_pool())
+        if pool_bytes <= 0:
+            return False
+        if (free_bytes + pool_bytes) < capture_budget:
+            return False
+        tp_size = max(1, int(getattr(self.scheduler, "tp_size", 1) or 1))
+        nnodes = max(
+            1,
+            int(
+                getattr(
+                    getattr(self.scheduler, "server_args", None),
+                    "nnodes",
+                    1,
+                )
+                or 1
+            ),
+        )
+        local_tp_size = max(1, tp_size // nnodes)
+        host_required = local_tp_size * int(1.2 * pool_bytes) + (2 << 30)
+        return host_memory_headroom_bytes() >= host_required
+
+    def check_graph_stash_ready(self, stash_op: str) -> bool:
+        import torch
+
+        st = self._stashed_graph
+        if stash_op.startswith("stash|"):
+            if st is None:
+                return False
+            if st.tms_slot is None:
+                return True
+            if not st.tms_paused or st.released_hbm_bytes <= 0:
+                return False
+            free_bytes, _ = torch.cuda.mem_get_info()
+            graph_bytes = self._estimate_graph_bytes()
+            capture_budget = max(int(graph_bytes * 1.5) + (2 << 30), 4 << 30)
+            return free_bytes >= capture_budget
+        if stash_op.startswith("restore|"):
+            _, target_ep = stash_op.split("|", 1)
+            if st is None or st.epoch != target_ep:
+                return False
+            if self.capture_model_signature() != st.baseline_sig:
+                return False
+            if not st.tms_paused:
+                return True
+            free_bytes, _ = torch.cuda.mem_get_info()
+            return free_bytes >= max(st.released_hbm_bytes, 0) + (512 << 20)
+        return True
 
     def evict_stashed_cuda_graphs(self) -> None:
         if self._stashed_graph is None:
@@ -173,9 +249,11 @@ class SchedulerAdapter:
         self._stashed_graph = None
         torch.cuda.synchronize()
         self._reset_glue(st.decode_runner)
+        g = None
         for g in (st.decode_runner, st.prefill_runner):
             if g is not None and g is not st.eager_runner:
                 g.backend.cleanup()
+        del g
         st.pinned_triton_kernels.clear()
         st.pinned_lru_tensors.clear()
         del st
@@ -185,6 +263,9 @@ class SchedulerAdapter:
 
     def stash_cuda_graphs(self, epoch: str, baseline_sig: bytes) -> None:
         import torch
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            set_graph_pool_id,
+        )
         from sglang.srt.model_executor.runner import (
             get_global_graph_memory_pool,
             set_global_graph_memory_pool,
@@ -192,8 +273,10 @@ class SchedulerAdapter:
         from sglang.srt.model_executor.runner_utils.pool import (
             _CAPTURE_STREAM_NAME,
             _teardown_borrow_pool,
+            estimate_graph_pool_bytes,
+            get_graph_memory_saver_tag,
         )
-        from sglang.srt.runtime_context import get_stream, set_stream
+        from sglang.srt.runtime_context import get_resources, get_stream, set_stream
 
         self.evict_stashed_cuda_graphs()
         if gc.get_freeze_count():
@@ -218,7 +301,9 @@ class SchedulerAdapter:
         pinned_lru: list[Any] = []
         stages.clear_sglang_lru_caches(pinned_cuda_tensors=pinned_lru)
         runner = self.runner
-        self._stashed_graph = _StashedGraphBundle(
+        active_slot = get_resources().graph_tms_slot
+        active_tag = get_graph_memory_saver_tag()
+        st = _StashedGraphBundle(
             epoch=epoch,
             baseline_sig=baseline_sig,
             attn_backend=runner.attn_backend,
@@ -238,11 +323,25 @@ class SchedulerAdapter:
             capture_stream=active_capture_stream,
             pinned_triton_kernels=snapshot_triton_compiled_kernels(),
             pinned_lru_tensors=pinned_lru,
+            tms_slot=active_slot,
         )
+        self._stashed_graph = st
         runner.decode_cuda_graph_runner = None
         runner.prefill_cuda_graph_runner = None
         runner.graph_shared_output = None
         set_global_graph_memory_pool(None)
+        set_graph_pool_id(None)
+        if active_slot is not None:
+            pool_bytes = estimate_graph_pool_bytes(st.graph_memory_pool)
+            torch.cuda.synchronize()
+            free_before, _ = torch.cuda.mem_get_info()
+            self.scheduler.memory_saver_adapter.pause(active_tag)
+            torch.cuda.synchronize()
+            free_after, _ = torch.cuda.mem_get_info()
+            st.tms_paused = True
+            delta = free_after - free_before
+            st.released_hbm_bytes = max(pool_bytes, delta) if delta > 0 else 0
+            get_resources().graph_tms_slot = 1 - active_slot
         set_stream(_CAPTURE_STREAM_NAME, next_stream)
         torch.cuda.synchronize()
 
@@ -256,7 +355,7 @@ class SchedulerAdapter:
             _CAPTURE_STREAM_NAME,
             _teardown_borrow_pool,
         )
-        from sglang.srt.runtime_context import get_stream, set_stream
+        from sglang.srt.runtime_context import get_resources, get_stream, set_stream
 
         st = self._stashed_graph
         if st is None or st.epoch != expected_epoch:
@@ -264,9 +363,26 @@ class SchedulerAdapter:
             raise RuntimeError(
                 f"Stashed CUDA graph epoch mismatch: expected {expected_epoch!r}, got {got!r}"
             )
-        self._stashed_graph = None
+        sig = st.baseline_sig
+        if self.capture_model_signature() != sig:
+            raise RuntimeError(
+                "Model parameter or buffer storage pointer moved; cannot restore stashed CUDA graphs"
+            )
         torch.cuda.synchronize()
         _teardown_borrow_pool()
+        if st.tms_paused:
+            free_bytes, _ = torch.cuda.mem_get_info()
+            needed_bytes = max(st.released_hbm_bytes, 0) + (512 << 20)
+            if free_bytes < needed_bytes:
+                raise RuntimeError(
+                    f"Insufficient free HBM to resume paused CUDA graphs: "
+                    f"free={free_bytes} < needed={needed_bytes}"
+                )
+            tag = f"cuda_graph_slot_{st.tms_slot}"
+            self.scheduler.memory_saver_adapter.resume(tag)
+            torch.cuda.synchronize()
+            st.tms_paused = False
+            get_resources().graph_tms_slot = st.tms_slot
         prev_stream = get_stream(_CAPTURE_STREAM_NAME)
         if prev_stream.cuda_stream != st.capture_stream.cuda_stream:
             self._alt_capture_stream = prev_stream
@@ -287,20 +403,19 @@ class SchedulerAdapter:
             runner.graph_time_usage = st.graph_time_usage
         self._reset_glue()
         self.current_graph_epoch = st.epoch
-        sig = st.baseline_sig
         owner = st.decode_runner or st.prefill_runner or st.eager_runner
         if owner is not None and hasattr(owner, "__dict__"):
             owner.__dict__.setdefault("_lu_triton_pins", list(st.pinned_triton_kernels))
             owner.__dict__.setdefault("_lu_lru_pins", list(st.pinned_lru_tensors))
-        if self.capture_model_signature() != sig:
-            raise RuntimeError(
-                "Model parameter or buffer storage pointer moved; cannot restore stashed CUDA graphs"
-            )
         torch.cuda.synchronize()
+        self._stashed_graph = None
         return sig
 
     def release_cuda_graphs(self, *, evict_stash: bool = True):
         import torch
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            set_graph_pool_id,
+        )
         from sglang.srt.model_executor.runner import set_global_graph_memory_pool
         from sglang.srt.model_executor.runner_utils.pool import _teardown_borrow_pool
 
@@ -322,6 +437,7 @@ class SchedulerAdapter:
             runner.attn_backend = None
             runner.eager_runner = None
         set_global_graph_memory_pool(None)
+        set_graph_pool_id(None)
         if evict_stash and self._stashed_graph is not None:
             self.evict_stashed_cuda_graphs()
         else:

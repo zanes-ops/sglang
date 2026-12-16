@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import tempfile
 import types
+import unittest
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -37,6 +38,8 @@ class _StashableFakeScheduler:
         self.sig = b"sig-v1"
         self.events: list[str] = []
         self.fail_next_graph_capture = False
+        self.stash_ready = True
+        self.restore_ready = True
 
     @property
     def stashed_graph_epoch(self) -> str:
@@ -50,6 +53,13 @@ class _StashableFakeScheduler:
 
     def can_stash_cuda_graphs(self) -> bool:
         return self.allow_stash
+
+    def check_graph_stash_ready(self, stash_op: str) -> bool:
+        if stash_op.startswith("stash|"):
+            return self.stash_ready
+        if stash_op.startswith("restore|"):
+            return self.restore_ready
+        return True
 
     def evict_stashed_cuda_graphs(self) -> None:
         if self.stashed is not None:
@@ -363,3 +373,268 @@ class TestCudaGraphInstantRollback(CustomTestCase):
             self.assertTrue(rb.success, rb.message)
             self.assertIn("evict:boot", s0.events)
             self.assertIn("init_graphs", s0.events)
+
+    def test_tp2_post_swap_readiness_fallback_on_stash_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, tree, s0, s1, mod0, mod1 = self._build_env(tmp)
+            base = tree.digest()
+            # 1) Rank 1 fails post-pause HBM check during stash| -> both ranks evict and recapture
+            s1.stash_ready = False
+            com1 = mgr.commit(
+                base_digest=base,
+                files={"srt/layers/demo_op.py": "def score(x):\n    return x + 11\n"},
+            )
+            self.assertTrue(com1.success, com1.message)
+            self.assertIn("evict:boot", s0.events)
+            self.assertIn("evict:boot", s1.events)
+            self.assertEqual(s0.stashed_graph_epoch, "")
+            self.assertEqual(s1.stashed_graph_epoch, "")
+
+            # 2) Both ranks stash cleanly on next commit, then Rank 1 fails pre-resume HBM check on rollback
+            s1.stash_ready = True
+            ep_before_c2 = s0.current_graph_epoch
+            com2 = mgr.commit(
+                base_digest=com1.tree_digest,
+                files={"srt/layers/demo_op.py": "def score(x):\n    return x + 22\n"},
+            )
+            self.assertTrue(com2.success, com2.message)
+            self.assertEqual(s0.stashed_graph_epoch, ep_before_c2)
+            self.assertEqual(s1.stashed_graph_epoch, ep_before_c2)
+
+            s0.events.clear()
+            s1.events.clear()
+            s1.restore_ready = False
+            rb = mgr.rollback(base_digest=com2.tree_digest)
+            self.assertTrue(rb.success, rb.message)
+            self.assertEqual(mod0.score(5), 16)
+            self.assertEqual(mod1.score(5), 16)
+            self.assertIn(f"evict:{ep_before_c2}", s0.events)
+            self.assertIn(f"evict:{ep_before_c2}", s1.events)
+            self.assertIn("init_backends", s0.events)
+            self.assertIn("init_graphs", s0.events)
+            self.assertIn("init_backends", s1.events)
+            self.assertIn("init_graphs", s1.events)
+            self.assertNotIn(f"restore:{ep_before_c2}", s0.events)
+            self.assertNotIn(f"restore:{ep_before_c2}", s1.events)
+
+    def test_mode2_vmm_pause_resume_direct_eviction_and_offload_guard(self) -> None:
+        from unittest.mock import patch
+
+        from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+        from sglang.srt.live_update.worker import SchedulerAdapter
+        from sglang.srt.managers.io_struct import (
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+        )
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            SchedulerWeightUpdaterManager,
+        )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            _CAPTURE_STREAM_NAME,
+            get_graph_memory_saver_tag,
+            set_global_graph_memory_pool,
+        )
+        from sglang.srt.runtime_context import get_context, get_resources, set_stream
+
+        class _FakeStream:
+            _next_id = 100
+
+            def __init__(self, device: Any = "cuda:0") -> None:
+                self.device = device
+                _FakeStream._next_id += 1
+                self.cuda_stream = _FakeStream._next_id
+
+        class _FakeGraphRunner:
+            def __init__(self, label: str, log: list[str]) -> None:
+                self.label = label
+                self.backend = types.SimpleNamespace(
+                    cleanup=lambda: log.append(f"cleanup:{label}")
+                )
+
+        class _FakeTMS:
+            def __init__(self, log: list[str], hbm_box: list[int]) -> None:
+                self.enabled = True
+                self.log = log
+                self.hbm_box = hbm_box
+
+            def pause(self, tag: str) -> None:
+                self.log.append(f"pause:{tag}")
+                if tag.startswith("cuda_graph_slot_"):
+                    self.hbm_box[0] += 4 << 30
+
+            def resume(self, tag: str) -> None:
+                self.log.append(f"resume:{tag}")
+                if tag.startswith("cuda_graph_slot_"):
+                    self.hbm_box[0] -= 4 << 30
+
+        log: list[str] = []
+        hbm_box = [5 << 30]  # 5 GiB free initially
+        tms = _FakeTMS(log, hbm_box)
+        fake_model = types.SimpleNamespace(
+            named_parameters=lambda: [("w", types.SimpleNamespace(data_ptr=lambda: 1000, shape=(4,), dtype="fp16"))],
+            named_buffers=lambda: [],
+        )
+        eager = object()
+        runner = types.SimpleNamespace(
+            model=fake_model,
+            attn_backend="attn_A",
+            decode_cuda_graph_runner=_FakeGraphRunner("decode_A", log),
+            prefill_cuda_graph_runner=_FakeGraphRunner("prefill_A", log),
+            eager_runner=eager,
+            graph_shared_output="out_A",
+            decode_cuda_graph_captured=True,
+            decode_cuda_graph_capture_bs=[1, 2],
+            graph_memory_usage={"decode": 2.0, "prefill": 2.0},
+            graph_time_usage={"decode": 1.0},
+            lora_manager=None,
+        )
+        wu = types.SimpleNamespace(offload_tags=set())
+        sched = types.SimpleNamespace(
+            tp_worker=types.SimpleNamespace(model_runner=runner, model_runner_list=[runner]),
+            draft_worker=None,
+            uocr_runtime=None,
+            memory_saver_adapter=tms,
+            weight_updater=wu,
+            tp_size=1,
+            server_args=types.SimpleNamespace(nnodes=1),
+            is_fully_idle=lambda: True,
+        )
+        adapter = SchedulerAdapter(sched)
+        with (
+            get_context().override_server_args(),
+            get_resources().override(
+                graph_tms_slot=0,
+                graph_memory_pool=None,
+                graph_pool_borrow=None,
+                streams={},
+            ),
+        ):
+            set_global_graph_memory_pool(("pool", 0))
+            set_stream(_CAPTURE_STREAM_NAME, _FakeStream())
+            self.assertEqual(get_graph_memory_saver_tag(), "cuda_graph_slot_0")
+
+            # External offload_tags must block live-update idle quiescence
+            self.assertTrue(adapter.is_fully_idle())
+            wu.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            self.assertFalse(adapter.is_fully_idle())
+            wu.offload_tags.clear()
+            self.assertTrue(adapter.is_fully_idle())
+
+            with (
+                patch("torch.cuda.synchronize"),
+                patch("torch.cuda.empty_cache"),
+                patch("torch.cuda.Stream", side_effect=_FakeStream),
+                patch(
+                    "torch.cuda.mem_get_info",
+                    side_effect=lambda *a, **kw: (hbm_box[0], 80 << 30),
+                ),
+                patch(
+                    "torch.cuda.memory_snapshot",
+                    return_value=[{"total_size": 4 << 30, "blocks": []}],
+                ),
+                patch(
+                    "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
+                    return_value=32 << 30,
+                ),
+            ):
+                # Mode 2 can_stash credits active pool_bytes (5 GiB free + 4 GiB pool >= 8 GiB budget)
+                self.assertTrue(adapter.can_stash_cuda_graphs())
+
+                # Commit B: stash A (slot 0) -> pause(cuda_graph_slot_0), flip slot to 1
+                sig_a = adapter.capture_model_signature()
+                adapter.stash_cuda_graphs("boot", sig_a)
+                self.assertEqual(log, ["pause:cuda_graph_slot_0"])
+                self.assertEqual(get_resources().graph_tms_slot, 1)
+                self.assertEqual(get_graph_memory_saver_tag(), "cuda_graph_slot_1")
+                self.assertTrue(adapter._stashed_graph.tms_paused)
+                self.assertEqual(adapter._stashed_graph.released_hbm_bytes, 4 << 30)
+                self.assertTrue(adapter.check_graph_stash_ready("stash|boot|tx_b"))
+
+                # Simulate B captured in slot 1
+                set_global_graph_memory_pool(("pool", 1))
+                runner.attn_backend = "attn_B"
+                runner.decode_cuda_graph_runner = _FakeGraphRunner("decode_B", log)
+                runner.prefill_cuda_graph_runner = _FakeGraphRunner("prefill_B", log)
+                hbm_box[0] -= 4 << 30
+
+                # External release_memory_occupation(["cuda_graph"]) while A is paused in slot 0:
+                # must pause active slot 1 + legacy "cuda_graph" and NEVER touch slot 0!
+                log.clear()
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
+                        return_value=types.SimpleNamespace(
+                            tp_group=types.SimpleNamespace(cpu_group=None)
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=lambda x: [x],
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+                    ),
+                    patch("torch.get_device_module"),
+                ):
+                    wum = SchedulerWeightUpdaterManager(
+                        tp_worker=sched.tp_worker,
+                        draft_worker=None,
+                        memory_saver_adapter=tms,
+                        flush_cache=lambda: True,
+                        is_fully_idle=lambda **kw: True,
+                        scheduler= None,
+                    )
+                    wum.release_memory_occupation(
+                        ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_CUDA_GRAPH])
+                    )
+                    self.assertEqual(
+                        log, ["pause:cuda_graph_slot_1", "pause:cuda_graph"]
+                    )
+                    log.clear()
+                    wum.resume_memory_occupation(
+                        ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_CUDA_GRAPH])
+                    )
+                    self.assertEqual(
+                        log, ["resume:cuda_graph", "resume:cuda_graph_slot_1"]
+                    )
+
+                # Rollback B -> A: release B (evict_stash=False), then restore A (resume slot 0)
+                log.clear()
+                adapter.release_cuda_graphs(evict_stash=False)
+                hbm_box[0] += 4 << 30
+                self.assertEqual(log, ["cleanup:decode_B", "cleanup:prefill_B"])
+                self.assertTrue(adapter.check_graph_stash_ready("restore|boot"))
+                adapter.restore_stashed_cuda_graphs("boot")
+                self.assertEqual(
+                    log,
+                    ["cleanup:decode_B", "cleanup:prefill_B", "resume:cuda_graph_slot_0"],
+                )
+                self.assertEqual(get_resources().graph_tms_slot, 0)
+                self.assertIsNone(adapter._stashed_graph)
+                self.assertEqual(runner.attn_backend, "attn_A")
+
+                # Now test A -> B -> C direct paused eviction without calling resume(A)!
+                log.clear()
+                adapter.stash_cuda_graphs("boot", sig_a)
+                self.assertEqual(log, ["pause:cuda_graph_slot_0"])
+                set_global_graph_memory_pool(("pool", 1))
+                runner.decode_cuda_graph_runner = _FakeGraphRunner("decode_B2", log)
+                runner.prefill_cuda_graph_runner = _FakeGraphRunner("prefill_B2", log)
+                hbm_box[0] -= 4 << 30
+
+                log.clear()
+                adapter.stash_cuda_graphs("tx_b2", sig_a)
+                # Must clean up paused A directly and pause B2 (slot 1) without ANY resume:cuda_graph_slot_0!
+                self.assertEqual(
+                    log,
+                    [
+                        "cleanup:decode_A",
+                        "cleanup:prefill_A",
+                        "pause:cuda_graph_slot_1",
+                    ],
+                )
+                self.assertEqual(get_resources().graph_tms_slot, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

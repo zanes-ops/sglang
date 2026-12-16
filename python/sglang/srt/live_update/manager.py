@@ -99,6 +99,7 @@ class RankStepReply(msgspec.Struct, frozen=True, kw_only=True):
     previous_kernels: tuple[KernelBuild, ...] = ()
     can_stash_graph: bool = False
     stashed_graph_epoch: str = ""
+    graph_stash_ready: bool = True
 
 
 class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
@@ -284,6 +285,7 @@ class RankUpdater:
         previous_kernels: tuple[KernelBuild, ...] = (),
         can_stash_graph: bool = False,
         stashed_graph_epoch: str = "",
+        graph_stash_ready: bool = True,
     ) -> RankStepReply:
         return RankStepReply(
             rank=self._rank,
@@ -299,6 +301,7 @@ class RankUpdater:
             previous_kernels=previous_kernels,
             can_stash_graph=can_stash_graph,
             stashed_graph_epoch=stashed_graph_epoch,
+            graph_stash_ready=graph_stash_ready,
         )
 
     def _require_tx(self, tx_id: str, expected_state: str) -> _RankTx:
@@ -449,6 +452,7 @@ class RankUpdater:
         ctx.state = "swapping"
         ctx.reenter_event_loop = bool(plan.reenter_event_loop)
 
+        graph_stash_ready = True
         if plan.level == Level.MODEL_FORWARD:
             stash_op = plan.graph_stash_op
             if stash_op.startswith("stash|") and callable(
@@ -508,9 +512,17 @@ class RankUpdater:
             if not self._scheduler.flush_cache():
                 raise RuntimeError("Scheduler.flush_cache() refused while gated")
 
+        if plan.level == Level.MODEL_FORWARD and plan.graph_stash_op:
+            ready_fn = getattr(self._scheduler, "check_graph_stash_ready", None)
+            if callable(ready_fn):
+                graph_stash_ready = bool(ready_fn(plan.graph_stash_op))
+
         ctx.state = "swapped"
         return self._reply(
-            tx_id, RankStep.SWAP_AND_FLUSH, previous_kernels=tuple(prev_kernels)
+            tx_id,
+            RankStep.SWAP_AND_FLUSH,
+            previous_kernels=tuple(prev_kernels),
+            graph_stash_ready=graph_stash_ready,
         )
 
     def _step_rebuild_and_verify(
@@ -552,6 +564,11 @@ class RankUpdater:
                     raise
                 self._scheduler.current_graph_epoch = new_ep
             else:
+                evict_fn = getattr(
+                    self._scheduler, "evict_stashed_cuda_graphs", None
+                )
+                if callable(evict_fn):
+                    evict_fn()
                 self._rebuild_fn(
                     scheduler=self._scheduler,
                     rerun=plan.rerun,
@@ -668,6 +685,7 @@ class LiveUpdateManager:
         self._active_kernels: dict[str, KernelBuild] = {}
         self._graph_epoch: str = "boot"
         self._last_quiesce_replies: list[RankStepReply] = []
+        self._last_swap_stash_ready: bool = True
         self._updates = 0
         self._last_error = ""
         self._published_status = self._build_status()
@@ -1536,6 +1554,21 @@ class LiveUpdateManager:
                 tx_id=tx_id, plan=plan, timings=timings, error=str(exc), budget=budget
             )
 
+        self._last_swap_stash_ready = all(r.graph_stash_ready for r in s_replies)
+        if (
+            plan.level == Level.MODEL_FORWARD
+            and plan.graph_stash_op
+            and not self._last_swap_stash_ready
+        ):
+            fallback_rerun = (
+                (Stage.BACKENDS, Stage.GRAPHS)
+                if Stage.BACKENDS not in plan.rerun
+                else plan.rerun
+            )
+            plan = msgspec.structs.replace(
+                plan, graph_stash_op="", rerun=fallback_rerun
+            )
+
         tr = time.monotonic()
         r_ok, _, r_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
@@ -1980,7 +2013,9 @@ class LiveUpdateManager:
             self._last_good_f = cand_f
             if rb_plan.level == Level.MODEL_FORWARD:
                 self._graph_epoch = (
-                    target_ep if can_fast_restore else f"tx_{rb_tx}"
+                    target_ep
+                    if (can_fast_restore and self._last_swap_stash_ready)
+                    else f"tx_{rb_tx}"
                 )
             elif target_ep:
                 self._graph_epoch = target_ep
@@ -2265,6 +2300,7 @@ def _decode_one_rank_payload(payload: Mapping[str, Any]) -> RankStepReply:
         previous_kernels=prev_k,
         can_stash_graph=bool(payload.get("can_stash_graph", False)),
         stashed_graph_epoch=str(payload.get("stashed_graph_epoch", "") or ""),
+        graph_stash_ready=bool(payload.get("graph_stash_ready", True)),
     )
 
 

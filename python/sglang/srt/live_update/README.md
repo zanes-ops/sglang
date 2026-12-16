@@ -1,8 +1,22 @@
-# `sglang.srt.live_update` — Live Code Update (`#55337`)
+# `sglang.srt.live_update` -- Live Code Update (`#55337`)
 
 Development and fast-iteration facility behind `--enable-live-update` (disabled by default in production).
 
-> **Stack Integration Note**: The core modules (`source_tree`, `recorder`, `differ`, `plan`, `swap`, `stages`, `kernels`, `manager`, `warm_restart`) are split into modular draft PRs; full `launch_server` wiring (instantiating `LiveUpdateManager` on `TokenizerManager` and invoking `recorder.finish_warmup()` after built-in warmup) lands in the final integration step on top of these modules.
+## PR Stack & Dependencies
+
+The Live Code Update implementation is split into a strictly linear PR stack (merge in order from top to bottom):
+
+| Order | PR | Depends On | Scope |
+| --- | --- | --- | --- |
+| 0 (Base) | `#56515` | `main` | Pure `live_update` interfaces (`recorder`, `source_tree`, `plan`, `swap`, `stages`, `kernels`, `scheduler`, `manager`, `table_check`) |
+| 1 | `#57166` | `#56515` | `SourceTree`, `StageRecorder`, AST `Differ`, 6-level `Planner`, `table_check`, and `README.md` |
+| 2 | `#57167` | `#57166` | In-process `swap`, CUDA Graph rebuild `stages`, and `TritonKernelAdapter` |
+| 3 | `#57168` | `#57167` | Multi-rank `LiveUpdateManager`, `RankUpdater`, `/live_update` HTTP/control-plane wiring, and CLI |
+| 4 | `#57169` | `#57168` | Surviving-HTTP `WarmRestartCoordinator` and `WeightCacheDaemon` digest guard (optional zero-copy weight reuse with `#56512`) |
+| 5 | `#57880` | `#57169` | End-to-end `launch_server` wiring (`--enable-live-update` across HTTP, TP Scheduler, Detokenizer, and `WeightCacheDaemon`) |
+| 6 (Optional) | `#57885` | `#57880` | `CudaJitKernelAdapter` plugin for native `sglang.kernels.jit` `.cu`/`.cuh` hot-swaps |
+
+Linear dependency chain: `main -> #56515 -> #57166 -> #57167 -> #57168 -> #57169 -> #57880 -> #57885`.
 
 ## Design Summary (v3 Hardened Architecture)
 

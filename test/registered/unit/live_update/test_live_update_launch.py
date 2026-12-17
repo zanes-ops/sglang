@@ -337,3 +337,41 @@ def test_forced_reload_reports_effective_flags(tmp_path):
     assert result.success, result
     assert supervisor.warm_restart.call_args.kwargs["reload_weights"] is True
     assert result.plan.reload_weights and result.plan.invalidate_graph_archive
+
+
+def test_scheduler_event_loops_skip_scheduling_while_live_update_gate_closed():
+    """Both normal and overlap loops must skip scheduling and on_idle while live_update_adapter.closed is True."""
+    import ast
+    from pathlib import Path
+
+    sched_src = (
+        Path(__file__).resolve().parents[4]
+        / "python/sglang/srt/managers/scheduler.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(sched_src)
+    methods = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "Scheduler":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name in (
+                    "event_loop_normal",
+                    "event_loop_overlap",
+                ):
+                    methods[item.name] = item
+    assert set(methods) == {"event_loop_normal", "event_loop_overlap"}
+    for name, fn in methods.items():
+        loops = [n for n in ast.walk(fn) if isinstance(n, ast.While)]
+        assert loops, f"{name} missing while loop"
+        body_src = [ast.unparse(stmt) for stmt in loops[0].body]
+        gated_continues = [
+            s
+            for s in body_src
+            if "lu_adapter.closed" in s and "continue" in s
+        ]
+        assert len(gated_continues) >= 2, (
+            f"{name} must guard both top-of-loop and post-ingest scheduling when gated"
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

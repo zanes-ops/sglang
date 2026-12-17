@@ -306,7 +306,7 @@ def wire_http_server(
     from sglang.srt.entrypoints.engine import Engine
     from sglang.srt.managers.tokenizer_manager import ServerStatus
     from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.runtime_context import get_exec, get_model
+    from sglang.srt.runtime_context import get_exec, get_model, get_observability
     from sglang.srt.utils.watchdog import SubprocessWatchdog
 
     recorder.bind_process(ProcessRole.HTTP)
@@ -376,6 +376,7 @@ def wire_http_server(
         graph is not None
         and graph.decode.backend in (Backend.FULL, Backend.DISABLED)
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
+        and not bool(get_observability().forward_hooks)
     )
     manager = LiveUpdateManager(
         source_tree=tree,

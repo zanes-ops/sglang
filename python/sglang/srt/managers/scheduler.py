@@ -2425,6 +2425,10 @@ class Scheduler(
         while True:
             if self.gracefully_exit:
                 break
+            lu_adapter = getattr(self, "live_update_adapter", None)
+            if lu_adapter is not None and lu_adapter.closed:
+                self.ingest_requests()
+                continue
             self.increment_scheduler_iterations()
 
             self.tick_elastic_scale()
@@ -2433,6 +2437,8 @@ class Scheduler(
             self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if lu_adapter is not None and lu_adapter.closed:
                 continue
 
             # Get the next batch to run
@@ -2472,6 +2478,10 @@ class Scheduler(
         while True:
             if self.gracefully_exit:
                 break
+            lu_adapter = getattr(self, "live_update_adapter", None)
+            if lu_adapter is not None and lu_adapter.closed:
+                self.ingest_requests()
+                continue
             self.increment_scheduler_iterations()
 
             self.tick_elastic_scale()
@@ -2480,6 +2490,8 @@ class Scheduler(
             self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if lu_adapter is not None and lu_adapter.closed:
                 continue
 
             process_last_batch_early = self.should_process_last_batch_early(
@@ -2616,9 +2628,11 @@ class Scheduler(
             for req in list(released):
                 self._add_request_to_queue(req)
         local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause or live update.
+        lu_adapter = getattr(self, "live_update_adapter", None)
         if (
             not self.pause_state.holds_inputs()
+            and not (lu_adapter is not None and lu_adapter.closed)
             and get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0

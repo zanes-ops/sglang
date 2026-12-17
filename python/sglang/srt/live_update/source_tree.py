@@ -27,7 +27,7 @@ _IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         "dist",
     }
 )
-_IGNORED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo", ".pyd"})
+_IGNORED_SUFFIXES = (".pyc", ".pyo", ".pyd")
 
 WEIGHT_BOUNDARY_PREFIXES: tuple[str, ...] = (
     "srt/configs/",
@@ -68,7 +68,7 @@ def validate_rel_path(path: str) -> str:
     ):
         raise InvalidSourcePathError(f"Disallowed path segment in {path!r}")
     norm = PurePosixPath(*parts).as_posix()
-    if any(norm.endswith(suf) for suf in _IGNORED_SUFFIXES):
+    if norm.endswith(_IGNORED_SUFFIXES):
         raise InvalidSourcePathError(f"Bytecode artifact path refused: {path!r}")
     return norm
 
@@ -164,9 +164,86 @@ class _StagedIndexOverlay:
 # raw_sha matches, so os.link()/os.unlink() ctime bumps during staging never
 # re-trigger AST parsing across unchanged files while st_ctime_ns still catches
 # same-mtime same-size in-place overwrites.
-_SignatureCache = dict[
-    str, tuple[tuple[int, int, int, int], bytes, Optional[bytes]]
-]
+_SignatureCache = dict[str, tuple[tuple[int, int, int, int], bytes, bytes | None]]
+
+
+_TREE_DOMAIN = b"sglang-source-tree-v1\n"
+_WEIGHT_DOMAIN = b"sglang-weight-boundary-v1\n"
+_FORWARD_DOMAIN = b"sglang-forward-boundary-v1\n"
+
+
+class _PlanView:
+    """One read-only candidate for the built-in planner. No filesystem to publish."""
+
+    def __init__(
+        self, tree: SourceTree, changes: dict[str, bytes], base_digest: str
+    ) -> None:
+        self.base_root = tree._root
+        self.files: dict[str, tuple[bytes, Path | bytes]] = {}
+        live = hashlib.sha256(_TREE_DOMAIN)
+        target = live.copy()
+        weights = hashlib.sha256(_WEIGHT_DOMAIN)
+        forward = hashlib.sha256(_FORWARD_DOMAIN)
+        for rel, fp in tree._iter_tracked_files():
+            is_weight = rel.startswith(WEIGHT_BOUNDARY_PREFIXES)
+            is_forward = rel.startswith(FORWARD_BOUNDARY_PREFIXES)
+            need_sem = is_weight or is_forward
+            size, sha, sem = tree._file_signatures(rel, fp, need_sem=need_sem)
+            _add_file(live, rel, size, sha)
+            data = changes.get(rel)
+            if data is not None:
+                size, sha = len(data), hashlib.sha256(data).digest()
+                if need_sem:
+                    sem = _semantic_signature(rel, data, sha)
+            _add_file(target, rel, size, sha)
+            if is_weight:
+                _add_boundary(weights, rel, sem)
+            if is_forward:
+                _add_boundary(forward, rel, sem)
+            self.files[rel] = (sha, data if data is not None else fp)
+
+        current = live.hexdigest()
+        if current != base_digest or not changes.keys() <= self.files.keys():
+            raise StaleTreeError(
+                f"stale base_digest {base_digest!r} or missing file; current {current!r}"
+            )
+        self.file_cache = _StagedIndexOverlay(
+            tree._file_index_cache, frozenset(self.files.keys() - changes.keys())
+        )
+        self._digest = target.hexdigest()
+        self._weights = weights.hexdigest()
+        self._forward = forward.hexdigest()
+
+    def digest(self) -> str:
+        return self._digest
+
+    def weight_digest(self) -> str:
+        return self._weights
+
+    def forward_digest(self) -> str:
+        return self._forward
+
+    def discard_staged(self) -> None:
+        self.files.clear()
+
+
+def _semantic_signature(rel: str, data: bytes, raw_sha: bytes) -> bytes:
+    if rel.endswith(".py"):
+        return _normalized_python_digest(data)
+    return b"bin:" + raw_sha
+
+
+def _add_file(h, rel: str, size: int, sha: bytes) -> None:
+    h.update(f"{len(rel)}:{rel}:{size}:".encode())
+    h.update(sha)
+    h.update(b"\n")
+
+
+def _add_boundary(h, rel: str, sem: bytes | None) -> None:
+    assert sem is not None
+    h.update(f"{len(rel)}:{rel}:".encode())
+    h.update(sem)
+    h.update(b"\n")
 
 
 class SourceTree:
@@ -216,7 +293,7 @@ class SourceTree:
                 if (
                     name in _IGNORED_DIR_NAMES
                     or name.startswith(".live_update_")
-                    or any(name.endswith(s) for s in _IGNORED_SUFFIXES)
+                    or name.endswith(_IGNORED_SUFFIXES)
                 ):
                     ignored.add(name)
                     continue
@@ -270,27 +347,26 @@ class SourceTree:
         if not self._root.is_dir():
             raise FileNotFoundError(f"SourceTree root does not exist: {self.root}")
         entries: list[tuple[str, Path]] = []
-        for cur, dirs, files in os.walk(self._root, topdown=True, followlinks=False):
-            cur_path = Path(cur)
-            dirs[:] = sorted(
-                d
-                for d in dirs
-                if d not in _IGNORED_DIR_NAMES
-                and not d.startswith(".live_update_")
-                and not (cur_path / d).is_symlink()
-            )
-            for fname in sorted(files):
-                if fname.startswith(".live_update_") or any(
-                    fname.endswith(suf) for suf in _IGNORED_SUFFIXES
-                ):
-                    continue
-                fp = cur_path / fname
-                if fp.is_symlink():
-                    raise InvalidSourcePathError(
-                        f"Symlink found inside source tree: {fp}"
-                    )
-                rel = fp.relative_to(self._root).as_posix()
-                entries.append((rel, fp))
+        # Keep the directory-entry type information until after filtering. Calling
+        # Path.is_symlink() and relative_to() for every file dominated hot scans.
+        todo = [(str(self._root), "")]
+        while todo:
+            directory, prefix = todo.pop()
+            with os.scandir(directory) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".live_update_"):
+                        continue
+                    rel = prefix + name
+                    if entry.is_dir():
+                        if name not in _IGNORED_DIR_NAMES and not entry.is_symlink():
+                            todo.append((entry.path, rel + "/"))
+                    elif not name.endswith(_IGNORED_SUFFIXES):
+                        if entry.is_symlink():
+                            raise InvalidSourcePathError(
+                                f"Symlink found inside source tree: {entry.path}"
+                            )
+                        entries.append((rel, Path(entry.path)))
         entries.sort(key=lambda item: item[0])
         return entries
 
@@ -312,23 +388,16 @@ class SourceTree:
             cached[2] if cached is not None and cached[1] == raw_sha else None
         )
         if need_sem and sem_sig is None:
-            sem_sig = (
-                _normalized_python_digest(data)
-                if rel.endswith(".py")
-                else b"bin:" + raw_sha
-            )
+            sem_sig = _semantic_signature(rel, data, raw_sha)
         self._sig_cache[rel] = (key, raw_sha, sem_sig)
         return len(data), raw_sha, sem_sig
 
     def digest(self) -> str:
         """Content digest of the tree; a commit names the digest it is based on."""
-        h = hashlib.sha256()
-        h.update(b"sglang-source-tree-v1\n")
+        h = hashlib.sha256(_TREE_DOMAIN)
         for rel, fp in self._iter_tracked_files():
             size, raw_sha, _ = self._file_signatures(rel, fp, need_sem=False)
-            h.update(f"{len(rel)}:{rel}:{size}:".encode("utf-8"))
-            h.update(raw_sha)
-            h.update(b"\n")
+            _add_file(h, rel, size, raw_sha)
         return h.hexdigest()
 
     def weight_digest(self) -> str:
@@ -338,30 +407,22 @@ class SourceTree:
         bodies so helper changes (such as MoE parameter-mapping functions) are
         never missed.
         """
-        h = hashlib.sha256()
-        h.update(b"sglang-weight-boundary-v1\n")
+        h = hashlib.sha256(_WEIGHT_DOMAIN)
         for rel, fp in self._iter_tracked_files():
             if not rel.startswith(WEIGHT_BOUNDARY_PREFIXES):
                 continue
             _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
-            assert sem_sig is not None
-            h.update(f"{len(rel)}:{rel}:".encode("utf-8"))
-            h.update(sem_sig)
-            h.update(b"\n")
+            _add_boundary(h, rel, sem_sig)
         return h.hexdigest()
 
     def forward_digest(self) -> str:
         """Digest of the forward and kernel boundary (Foundry archive key, Part 2.4)."""
-        h = hashlib.sha256()
-        h.update(b"sglang-forward-boundary-v1\n")
+        h = hashlib.sha256(_FORWARD_DOMAIN)
         for rel, fp in self._iter_tracked_files():
             if not rel.startswith(FORWARD_BOUNDARY_PREFIXES):
                 continue
             _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
-            assert sem_sig is not None
-            h.update(f"{len(rel)}:{rel}:".encode("utf-8"))
-            h.update(sem_sig)
-            h.update(b"\n")
+            _add_boundary(h, rel, sem_sig)
         return h.hexdigest()
 
     def read(self, path: str) -> Optional[str]:
@@ -394,6 +455,18 @@ class SourceTree:
             },
             base_digest=base_digest,
         )
+
+    def stage_for_plan(
+        self, files: Mapping[str, bytes | None], *, base_digest: str
+    ) -> SourceTree | _PlanView:
+        """Overlay existing files only. Keep filesystem semantics for add/delete."""
+        normalized = self._validate_bytes_patch(files)
+        changes = {}
+        for rel, data in normalized.items():
+            if data is None or not (self._root / rel).is_file():
+                return self.stage_bytes(normalized, base_digest=base_digest)
+            changes[rel] = data
+        return _PlanView(self, changes, base_digest)
 
     def stage_bytes(
         self, files: Mapping[str, Optional[bytes]], *, base_digest: str

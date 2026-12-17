@@ -23,7 +23,7 @@ import msgspec
 from sglang.srt.live_update.differ import FileDiff, diff_source
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
-from sglang.srt.live_update.source_tree import SourceTree
+from sglang.srt.live_update.source_tree import SourceTree, StaleTreeError, _PlanView
 
 
 class Level(str, enum.Enum):
@@ -585,10 +585,21 @@ class _FileFacts(msgspec.Struct):
     has_kernel: bool = False
 
 
+def _read_verified(rel: str, source: Path | bytes, digest: bytes | None) -> bytes:
+    if isinstance(source, bytes):
+        return source
+    data = source.read_bytes()
+    if digest is not None and hashlib.sha256(data).digest() != digest:
+        raise StaleTreeError(f"source changed while planning: {rel}")
+    return data
+
+
 class _TreeIndex:
     """Cached cross-file runtime import, re-export, class-hierarchy, and call index."""
 
-    def __init__(self, root: Path, file_cache=None) -> None:
+    def __init__(
+        self, root: Path, file_cache=None, *, view: _PlanView | None = None
+    ) -> None:
         self.root = root
         self._file_cache = file_cache if file_cache is not None else {}
         self._incomplete = False
@@ -608,20 +619,22 @@ class _TreeIndex:
         self.loader_files: set[str] = set()
         self.quant_files: set[str] = set()
         self.forward_class_files: set[str] = set()
-        self._build()
+        self._build(view)
 
-    def _index_one_file(self, rel: str, py_file: Path) -> None:
+    def _index_one_file(
+        self, rel: str, py_file: Path | bytes, digest: bytes | None = None
+    ) -> None:
         if rel.startswith(("test/", "tests/", "srt/live_update/")):
             return
         try:
-            data = py_file.read_bytes()
-            digest = hashlib.sha256(data).digest()
             entry = self._file_cache.get(rel)
-            if entry is not None and entry[0] == digest:
-                facts = entry[1]
-            else:
-                facts = self._parse_file(rel, data.decode("utf-8"))
-                self._file_cache[rel] = (digest, facts)
+            if digest is None or entry is None or entry[0] != digest:
+                data = _read_verified(rel, py_file, digest)
+                digest = digest or hashlib.sha256(data).digest()
+                if entry is None or entry[0] != digest:
+                    entry = (digest, self._parse_file(rel, data.decode("utf-8")))
+                    self._file_cache[rel] = entry
+            facts = entry[1]
         except OSError:
             self._incomplete = True
             return
@@ -779,25 +792,46 @@ class _TreeIndex:
                     self.native_header_importers[included_hdr] = merged_py
                     inc_changed = True
 
-    def _build(self) -> None:
+    def _build(self, view: _PlanView | None = None) -> None:
         if not self.root.is_dir():
+            self._incomplete = True
             return
-        for py_file in self.root.rglob("*.py"):
-            rel = py_file.relative_to(self.root).as_posix()
-            self._index_one_file(rel, py_file)
+        # A plan-only view already enumerated and hashed the entire package.
+        # Reuse just per-file facts. Construct all reverse edges from scratch.
+        if view is None:
+            entries = sorted(
+                (fp.relative_to(self.root).as_posix(), (None, fp))
+                for fp in self.root.rglob("*")
+                if fp.is_file()
+            )
+        else:
+            entries = view.files.items()
         inc_re = re.compile(r'#\s*include\s*[<"]([^>"]+)[>"]')
-        for ext in ("*.cuh", "*.cu", "*.h", "*.hpp", "*.cc", "*.cpp"):
-            for nf in self.root.rglob(ext):
-                rel_nf = nf.relative_to(self.root).as_posix()
-                if rel_nf.startswith("kernels/aot/"):
+        for rel, (digest, source) in entries:
+            if rel.endswith(".py"):
+                self._index_one_file(rel, source, digest)
+            elif rel.endswith((".cuh", ".cu", ".h", ".hpp", ".cc", ".cpp")):
+                if rel.startswith("kernels/aot/"):
                     continue
-                try:
-                    nraw = nf.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
-                includer_name = nf.name
-                for m_inc in inc_re.finditer(nraw):
-                    inc_base = Path(m_inc.group(1)).name
+                entry = self._file_cache.get(rel)
+                if digest is None or entry is None or entry[0] != digest:
+                    try:
+                        data = _read_verified(rel, source, digest)
+                    except OSError:
+                        self._incomplete = True
+                        continue
+                    includes = {
+                        Path(name).name
+                        for name in inc_re.findall(
+                            data.decode("utf-8", errors="ignore")
+                        )
+                    }
+                    if digest is not None:
+                        self._file_cache[rel] = (digest, includes)
+                else:
+                    includes = entry[1]
+                includer_name = Path(rel).name
+                for inc_base in includes:
                     if inc_base and inc_base != includer_name:
                         self.native_include_edges[inc_base].add(includer_name)
         self._propagate_reexports()
@@ -830,9 +864,16 @@ class _TreeIndex:
         self._propagate_reexports()
 
 
-def _get_tree_index(source_tree: Optional[SourceTree]) -> Optional[_TreeIndex]:
+def _get_tree_index(
+    source_tree: SourceTree | _PlanView | None,
+) -> _TreeIndex | None:
     if source_tree is None:
         return None
+    if isinstance(source_tree, _PlanView):
+        built = _TreeIndex(
+            source_tree.base_root, source_tree.file_cache, view=source_tree
+        )
+        return None if built._incomplete else built
     root_path = Path(source_tree.root).resolve()
     if not root_path.is_dir():
         return None
@@ -878,7 +919,7 @@ def plan(
     *,
     changes: Sequence[FileChange],
     records: Sequence[StageRecord],
-    source_tree: Optional[SourceTree] = None,
+    source_tree: SourceTree | _PlanView | None = None,
     kernels: Sequence[KernelAdapter] = (),
     expected_processes: Sequence[
         tuple[ProcessRole, int] | tuple[ProcessRole, int, int, int]

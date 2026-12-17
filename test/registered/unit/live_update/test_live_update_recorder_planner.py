@@ -465,3 +465,9 @@ class TestDifferAndPlanner(CustomTestCase):
                 (pkg / "srt" / "models" / "owned.py").read_text(),
                 "def calc(): return 1\n",
             )
+
+
+if __name__ == "__main__":
+    import unittest
+
+    unittest.main()

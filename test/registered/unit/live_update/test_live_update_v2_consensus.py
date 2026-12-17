@@ -18,6 +18,9 @@ from sglang.srt.live_update.warm_restart import (
     WarmRestartHandles,
     WeightCacheGenerationTracker,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def test_differ_refuses_dict_cache_writer_only() -> None:
@@ -330,3 +333,7 @@ def test_recorder_finish_warmup_nested_stage_and_threadpool_propagation() -> Non
             recorder.disarm()
     finally:
         recorder._STATE = prev_state
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -84,7 +84,7 @@ def terminate_worker_group_simultaneously(
         for pid in unique_pids:
             try:
                 reap_fn(pid)
-            except Exception:
+            except (ChildProcessError, ProcessLookupError):
                 pass
     return unique_pids
 
@@ -202,7 +202,10 @@ class WarmRestartCoordinator:
 
         new_tm, new_tpl = self._handles.init_tokenizer_manager_fn(sargs, new_port_args)
         sched_res.wait_for_ready()
-        new_tm.max_req_input_len = sched_res.scheduler_infos[0]["max_req_input_len"]
+        sched_info = sched_res.scheduler_infos[0]
+        if "max_req_len" in sched_info:
+            new_tm.max_req_len = sched_info["max_req_len"]
+        new_tm.max_req_input_len = sched_info["max_req_input_len"]
 
         all_procs = list(sched_procs) + list(detok_procs)
         all_names = [f"scheduler_{i}" for i in range(len(sched_procs))] + list(

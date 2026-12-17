@@ -12,6 +12,9 @@ from sglang.srt.live_update import kernels, plan, recorder, swap
 from sglang.srt.live_update.plan import FileChange, Level
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.source_tree import SourceTree
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def test_monitoring_gap_latched_on_disarm_and_enforced_by_plan() -> None:
@@ -478,4 +481,5 @@ def test_tier1_canonical_type_checking_and_annotation_compatibility() -> None:
     assert differ.diff_source(star_tc1, star_tc2).refused
 
 
-
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

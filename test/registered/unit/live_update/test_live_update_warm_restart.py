@@ -3,11 +3,16 @@ from __future__ import annotations
 import signal
 from types import SimpleNamespace
 
+import pytest
+
 from sglang.srt.live_update.warm_restart import (
     WarmRestartCoordinator,
     WarmRestartHandles,
     WeightCacheGenerationTracker,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> None:
@@ -30,7 +35,7 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     handles = WarmRestartHandles(
         server_args=SimpleNamespace(tp_size=2),
         init_tokenizer_manager_fn=lambda sargs, pargs: (
-            SimpleNamespace(server_status="Starting", max_req_input_len=0),
+            SimpleNamespace(server_status="Starting", max_req_len=0, max_req_input_len=0),
             SimpleNamespace(),
         ),
         run_scheduler_process_fn=lambda *a: None,
@@ -49,7 +54,7 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     new_sched_res = SimpleNamespace(
         all_child_pids=[2001, 2002],
         scheduler_procs=[SimpleNamespace(pid=2001), SimpleNamespace(pid=2002)],
-        scheduler_infos=[{"max_req_input_len": 32768}],
+        scheduler_infos=[{"max_req_len": 32774, "max_req_input_len": 32768}],
         wait_for_ready=lambda: events.append(("wait_ready", True)),
     )
     installed_state: list[object] = []
@@ -94,6 +99,7 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     ]
     tm_installed, _ = installed_state[-1]
     assert tm_installed.server_status == "Up"
+    assert tm_installed.max_req_len == 32774
     assert tm_installed.max_req_input_len == 32768
 
     # 2. Fail fast BEFORE stopping watchdog or killing workers if daemon refresh lacks callback!
@@ -114,6 +120,7 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     assert handles.weight_tracker.generation == 0
 
     # 3. With refresh callback wired, changed weight_digest refreshes and bumps WeightCache generation!
+    new_sched_res.scheduler_infos = [{"max_req_len": 16390, "max_req_input_len": 16384}]
     refreshed: list[tuple[str, int]] = []
     coord._refresh_weight_daemon_fn = lambda wd, wg: refreshed.append((wd, wg))
     r2 = coord.warm_restart(
@@ -127,3 +134,52 @@ def test_warm_restart_simultaneous_sigkill_watchdog_and_wc_digest_guard() -> Non
     assert r2["weight_cache_generation"] == 1
     assert refreshed == [("wdig_v2", 1)]
     assert coord.generation == 2
+    tm_installed2, _ = installed_state[-1]
+    assert tm_installed2.max_req_len == 16390
+    assert tm_installed2.max_req_input_len == 16384
+
+
+def test_warm_restart_propagates_confirmed_reap_failure() -> None:
+    """If reap_fn reports an old worker still alive, warm_restart must abort instead of reusing IPC endpoints."""
+    old_sched_res = SimpleNamespace(
+        all_child_pids=[3001],
+        scheduler_procs=[SimpleNamespace(pid=3001)],
+    )
+    handles = WarmRestartHandles(
+        server_args=SimpleNamespace(tp_size=1),
+        init_tokenizer_manager_fn=lambda s, p: (SimpleNamespace(), SimpleNamespace()),
+        run_scheduler_process_fn=lambda *a: None,
+        run_detokenizer_process_fn=lambda *a: None,
+        scheduler_result=old_sched_res,
+        watchdog=SimpleNamespace(start=lambda: None, stop=lambda: None),
+        weight_tracker=WeightCacheGenerationTracker(active_weight_digest=""),
+    )
+    launched = []
+
+    def _fail_reap(pid: int) -> None:
+        raise RuntimeError(f"Old worker pid={pid} remained alive after teardown")
+
+    coord = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda s: SimpleNamespace(),
+        launch_schedulers_fn=lambda *a: launched.append(a),
+        launch_detokenizers_fn=lambda **kw: ([], []),
+        watchdog_factory=lambda p, n: SimpleNamespace(start=lambda: None, stop=lambda: None),
+        set_global_state_fn=lambda *a: None,
+        server_up_status="Up",
+        kill_fn=lambda pid, sig: None,
+        reap_fn=_fail_reap,
+    )
+    with pytest.raises(RuntimeError, match="remained alive"):
+        coord.warm_restart(
+            tree_digest="t1",
+            weight_digest="w1",
+            forward_digest="f1",
+            reload_weights=False,
+            invalidate_graph_archive=True,
+        )
+    assert not launched
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

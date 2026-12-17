@@ -287,9 +287,16 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
         lines = [c.co_firstlineno for c in olds]
         if len(olds) != len(news) or len(set(lines)) != len(lines):
             raise Refused([f"{qual}: cannot match code objects one to one"])
-        if fn.__code__.co_firstlineno not in lines:
+        if fn.__code__.co_firstlineno in lines:
+            new_code = news[lines.index(fn.__code__.co_firstlineno)]
+        elif len(olds) == 1 and _code_fingerprint(fn.__code__) == _code_fingerprint(
+            olds[0]
+        ):
+            # A prior comment/formatting-only commit shifted source lines without
+            # replacing this function's live code object.
+            new_code = news[0]
+        else:
             raise Refused([f"{qual}: live code lineno does not match old_src"])
-        new_code = news[lines.index(fn.__code__.co_firstlineno)]
         if new_code.co_freevars != fn.__code__.co_freevars:
             raise Refused([f"{qual}: closure freevars changed"])
         if new_code.co_cellvars != fn.__code__.co_cellvars:

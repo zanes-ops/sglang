@@ -12,6 +12,9 @@ from triton.runtime.jit import _triton_jit_function_registry
 
 from sglang.srt.live_update import differ, kernels, stages, swap
 from sglang.srt.live_update.source_tree import SourceTree
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def test_swap_defaults_lru_cache_and_frozen_gc_isolation() -> None:
@@ -142,3 +145,117 @@ def test_stages_module_tree_signature_allows_scratch_realloc_rejects_shape_drift
     m.register_buffer("buf", torch.ones(8))
     with pytest.raises(RuntimeError):
         stages.verify_module_tree_signature(m, sig)
+
+
+def test_swap_allows_unique_qualname_after_comment_line_shift() -> None:
+    """A prior comment-only edit shifts line numbers without swapping live code; the next real edit must succeed."""
+    s0 = "def f(x):\n    return x + 1\n"
+    s1 = "# comment 1\n# comment 2\n\ndef f(x):\n    return x + 1\n"
+    s2 = "# comment 1\n# comment 2\n\ndef f(x):\n    return x + 2\n"
+    m = types.ModuleType("_ut_lineno_shift")
+    m.__file__ = "<lineno_shift>"
+    exec(compile(s0, "<lineno_shift>", "exec", dont_inherit=True), m.__dict__)
+    assert m.f(3) == 4
+    # First edit (comment-only) is a no-op: live co_firstlineno remains 1 while source moves to line 4.
+    rep1 = swap.apply(module=m, old_src=s0, new_src=s1)
+    assert rep1.functions == ()
+    assert m.f.__code__.co_firstlineno == 1
+    # Second edit changes body using s1 as old_src: fingerprint fallback matches uniquely and swaps cleanly.
+    rep2 = swap.apply(module=m, old_src=s1, new_src=s2)
+    assert rep2.functions == ("f",)
+    assert m.f(3) == 5
+    swap.verify(module=m, expected_src=s2)
+    swap.rollback(rep2)
+    assert m.f(3) == 4
+
+
+def test_swap_rejects_shifted_lineno_when_fingerprint_mismatches() -> None:
+    s0 = "def f(x):\n    return x + 1\n"
+    s1_wrong = "# shifted\n\ndef f(x):\n    return x + 99\n"
+    s2 = "# shifted\n\ndef f(x):\n    return x + 2\n"
+    m = types.ModuleType("_ut_lineno_mismatch")
+    m.__file__ = "<lineno_mismatch>"
+    exec(compile(s0, "<lineno_mismatch>", "exec", dont_inherit=True), m.__dict__)
+    with pytest.raises(swap.Refused, match="lineno does not match"):
+        swap.apply(module=m, old_src=s1_wrong, new_src=s2)
+
+
+def test_clear_lru_caches_pins_nested_dict_cuda_tensors_and_deduplicates() -> None:
+    """Nested dicts of CUDA tensors (including cycles) must be pinned and deduplicated across clears."""
+    import functools
+
+    class Tensor:
+        def __init__(self, tag: str):
+            self.is_cuda = True
+            self.tag = tag
+
+    t_direct = Tensor("direct")
+    t_dict = Tensor("dict")
+    t_nested = Tensor("nested")
+
+    mod_name = "sglang.srt._ut_dict_pin_mod"
+    mod = types.ModuleType(mod_name)
+
+    @functools.cache
+    def get_ws():
+        cyc = {"inner": {"deep": t_nested}, "flat": t_dict}
+        cyc["self"] = cyc
+        return (t_direct, cyc)
+
+    mod.get_ws = get_ws
+    sys.modules[mod_name] = mod
+    try:
+        _ = mod.get_ws()
+        pins: dict[int, object] = {}
+        cleared = stages.clear_sglang_lru_caches(pinned_cuda_tensors=pins)
+        assert cleared >= 1
+        assert {id(t_direct), id(t_dict), id(t_nested)} <= set(pins.keys())
+        # Re-populating and clearing again into the same dict deduplicates by object id.
+        _ = mod.get_ws()
+        before_len = len(pins)
+        stages.clear_sglang_lru_caches(pinned_cuda_tensors=pins)
+        assert len(pins) == before_len
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_clear_lru_caches_preserve_cuda_tensors_skips_gpu_workspace_wrappers() -> None:
+    """When preserve_cuda_tensors=True, pure-Python memos clear while GPU-tensor caches stay intact."""
+    import functools
+
+    class Tensor:
+        def __init__(self):
+            self.is_cuda = True
+
+    mod_name = "sglang.srt._ut_preserve_cuda_mod"
+    mod = types.ModuleType(mod_name)
+    calls = {"ws": 0, "cfg": 0}
+
+    @functools.cache
+    def get_gpu_ws():
+        calls["ws"] += 1
+        return {"buf": Tensor()}
+
+    @functools.cache
+    def get_py_cfg():
+        calls["cfg"] += 1
+        return {"k": 1}
+
+    mod.get_gpu_ws = get_gpu_ws
+    mod.get_py_cfg = get_py_cfg
+    sys.modules[mod_name] = mod
+    try:
+        first_ws = mod.get_gpu_ws()
+        _ = mod.get_py_cfg()
+        stages.clear_sglang_lru_caches(preserve_cuda_tensors=True)
+        # Pure-Python memo was cleared; GPU workspace wrapper stayed intact with zero reallocation.
+        assert mod.get_gpu_ws() is first_ws
+        assert calls["ws"] == 1
+        _ = mod.get_py_cfg()
+        assert calls["cfg"] == 2
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

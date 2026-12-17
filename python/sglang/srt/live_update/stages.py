@@ -91,13 +91,55 @@ def verify_module_tree_signature(model: Any, baseline: bytes) -> None:
             )
 
 
-def clear_sglang_lru_caches() -> int:
+def _collect_cuda_tensors(
+    obj: Any,
+    out: list[Any] | dict[int, Any],
+    seen: set[int],
+    depth: int = 0,
+) -> None:
+    if depth > 6 or obj is None or type(obj).__name__ == "LazyImport":
+        return
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    if type(obj).__name__ == "Tensor" and getattr(obj, "is_cuda", False) is True:
+        if isinstance(out, dict):
+            out[oid] = obj
+        else:
+            out.append(obj)
+        return
+    if isinstance(obj, dict):
+        for dv in list(obj.values()):
+            _collect_cuda_tensors(dv, out, seen, depth + 1)
+    elif isinstance(obj, (tuple, list, set, frozenset)):
+        for x in obj:
+            _collect_cuda_tensors(x, out, seen, depth + 1)
+
+
+def clear_sglang_lru_caches(
+    pinned_cuda_tensors: Optional[list[Any] | dict[int, Any]] = None,
+    *,
+    preserve_cuda_tensors: bool = False,
+) -> int:
     """Clear ``functools.lru_cache`` / ``functools.cache`` wrappers across loaded ``sglang.*``
     modules and their classes so unchanged callers (e.g. ``get_moe_configs``) never return
-    stale values after a callee's body is swapped."""
+    stale values after a callee's body is swapped.
+
+    When ``preserve_cuda_tensors=True`` (used while active CUDA graphs remain live),
+    wrappers whose cached entries contain CUDA tensors are left intact instead of
+    evicting and reallocating graph-referenced GPU workspaces on every runtime swap.
+    """
+    import gc
+
     cleared = 0
     seen_cls: set[int] = set()
     seen_w: set[int] = set()
+    seen_objs: set[int] = (
+        {id(x) for x in pinned_cuda_tensors}
+        if isinstance(pinned_cuda_tensors, list)
+        else set()
+    )
 
     def _clear_obj(obj: Any) -> None:
         nonlocal cleared
@@ -106,6 +148,16 @@ def clear_sglang_lru_caches() -> int:
         # Check concrete C wrapper type name without triggering __getattr__ on LazyImport proxies!
         if type(obj).__name__ == "_lru_cache_wrapper":
             seen_w.add(id(obj))
+            if preserve_cuda_tensors:
+                found: list[Any] = []
+                probe_seen: set[int] = set()
+                for ref in gc.get_referents(obj):
+                    _collect_cuda_tensors(ref, found, probe_seen, depth=0)
+                    if found:
+                        return
+            elif pinned_cuda_tensors is not None:
+                for ref in gc.get_referents(obj):
+                    _collect_cuda_tensors(ref, pinned_cuda_tensors, seen_objs, depth=0)
             try:
                 obj.cache_clear()
                 cleared += 1

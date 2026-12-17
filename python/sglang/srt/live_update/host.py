@@ -390,6 +390,7 @@ def wire_http_server(
             ),
         ),
         allow_live_runtime=True,
+        require_state_guard=True,
         backend_certified=can_rebuild,
     )
     tokenizer.live_update_admission = Admission(tokenizer)

@@ -39,6 +39,9 @@ class _StashedGraphBundle:
     tms_slot: Optional[int] = None
     tms_paused: bool = False
     released_hbm_bytes: int = 0
+    prefill_attention_backend_str: Optional[str] = None
+    decode_attention_backend_str: Optional[str] = None
+    named_buffers_sig: tuple = ()
 
 
 class SchedulerAdapter:
@@ -52,14 +55,26 @@ class SchedulerAdapter:
         self._stashed_graph: Optional[_StashedGraphBundle] = None
         self._alt_capture_stream: Any = None
 
+    @staticmethod
+    def _named_buffers_compatible(st: _StashedGraphBundle) -> bool:
+        if not st.named_buffers_sig:
+            return True
+        from sglang.srt.live_update.state_guard import _named_buffers_signature
+
+        cur_map = {entry[0]: entry for entry in _named_buffers_signature()}
+        return all(cur_map.get(entry[0]) == entry for entry in st.named_buffers_sig)
+
     @property
     def stashed_graph_epoch(self) -> str:
         st = self._stashed_graph
         if st is None:
             return ""
-        # Require exact parameter AND buffer storage pointers (not just shapes)
+        # Require exact parameter, buffer, and named-workspace storage pointers
         # so a moved buffer falls back to recapture rather than replaying old pointers.
-        if self.capture_model_signature() != st.baseline_sig:
+        if (
+            self.capture_model_signature() != st.baseline_sig
+            or not self._named_buffers_compatible(st)
+        ):
             self.evict_stashed_cuda_graphs()
             return ""
         return st.epoch
@@ -229,7 +244,10 @@ class SchedulerAdapter:
             _, target_ep = stash_op.split("|", 1)
             if st is None or st.epoch != target_ep:
                 return False
-            if self.capture_model_signature() != st.baseline_sig:
+            if (
+                self.capture_model_signature() != st.baseline_sig
+                or not self._named_buffers_compatible(st)
+            ):
                 return False
             if not st.tms_paused:
                 return True
@@ -303,6 +321,8 @@ class SchedulerAdapter:
         runner = self.runner
         active_slot = get_resources().graph_tms_slot
         active_tag = get_graph_memory_saver_tag()
+        from sglang.srt.live_update.state_guard import _named_buffers_signature
+
         st = _StashedGraphBundle(
             epoch=epoch,
             baseline_sig=baseline_sig,
@@ -324,6 +344,13 @@ class SchedulerAdapter:
             pinned_triton_kernels=snapshot_triton_compiled_kernels(),
             pinned_lru_tensors=pinned_lru,
             tms_slot=active_slot,
+            prefill_attention_backend_str=getattr(
+                runner, "prefill_attention_backend_str", None
+            ),
+            decode_attention_backend_str=getattr(
+                runner, "decode_attention_backend_str", None
+            ),
+            named_buffers_sig=_named_buffers_signature(),
         )
         self._stashed_graph = st
         runner.decode_cuda_graph_runner = None
@@ -364,9 +391,12 @@ class SchedulerAdapter:
                 f"Stashed CUDA graph epoch mismatch: expected {expected_epoch!r}, got {got!r}"
             )
         sig = st.baseline_sig
-        if self.capture_model_signature() != sig:
+        if (
+            self.capture_model_signature() != sig
+            or not self._named_buffers_compatible(st)
+        ):
             raise RuntimeError(
-                "Model parameter or buffer storage pointer moved; cannot restore stashed CUDA graphs"
+                "Model parameter, buffer, or named workspace pointer moved; cannot restore stashed CUDA graphs"
             )
         torch.cuda.synchronize()
         _teardown_borrow_pool()
@@ -391,6 +421,10 @@ class SchedulerAdapter:
         set_stream(_CAPTURE_STREAM_NAME, st.capture_stream)
         runner = self.runner
         runner.attn_backend = st.attn_backend
+        if st.prefill_attention_backend_str is not None:
+            runner.prefill_attention_backend_str = st.prefill_attention_backend_str
+        if st.decode_attention_backend_str is not None:
+            runner.decode_attention_backend_str = st.decode_attention_backend_str
         runner.eager_runner = st.eager_runner
         runner.prefill_cuda_graph_runner = st.prefill_runner
         runner.decode_cuda_graph_runner = st.decode_runner
@@ -460,6 +494,7 @@ class SchedulerAdapter:
 
 def init_rank(scheduler: Scheduler, rank: int) -> tuple[SchedulerAdapter, RankUpdater]:
     from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+    from sglang.srt.live_update.state_guard import StateGuard, register_builtin_resets
 
     recorder.bind_process(recorder.ProcessRole.RANK, rank)
     adapter = SchedulerAdapter(scheduler)
@@ -469,7 +504,9 @@ def init_rank(scheduler: Scheduler, rank: int) -> tuple[SchedulerAdapter, RankUp
         scheduler=adapter,
         kernels=(TritonKernelAdapter(), CudaJitKernelAdapter()),
         snapshot_fn=recorder.serving_snapshot,
+        state_guard=StateGuard(scheduler),
     )
+    register_builtin_resets(updater.resets, scheduler)
     return adapter, updater
 
 

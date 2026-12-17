@@ -44,6 +44,7 @@ from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry, RankSchedule
 from sglang.srt.live_update.source_tree import (
     SourceTree,
     StaleTreeError,
+    _PlanView,
     validate_rel_path,
 )
 from sglang.srt.live_update.stages import ResetRegistry, WeightCorruptedError
@@ -440,7 +441,9 @@ class RankUpdater:
                 release_graphs=True,
             )
         else:
-            _stages_mod.clear_sglang_lru_caches()
+            # Active CUDA graphs remain live on RUNTIME/SWAP_ONLY; leave any
+            # @lru_cache holding CUDA tensors intact instead of reallocating/leaking.
+            _stages_mod.clear_sglang_lru_caches(preserve_cuda_tensors=True)
             if plan.invalidate_graph_archive:
                 self._scheduler.invalidate_cuda_graph_archive()
             ctx.baseline_sig = self._scheduler.capture_model_signature()
@@ -829,8 +832,9 @@ class LiveUpdateManager:
         raw_patch: Mapping[str, Optional[bytes]],
         budget: _Deadline,
         override_records: Optional[Sequence[StageRecord]] = None,
+        materialize: bool = False,
     ) -> tuple[
-        SourceTree,
+        SourceTree | _PlanView,
         dict[str, Optional[str]],
         dict[str, Optional[str]],
         dict[str, Optional[bytes]],
@@ -840,7 +844,14 @@ class LiveUpdateManager:
         tuple[tuple[ProcessRole, int, int, int], ...],
         list[StageRecord],
     ]:
-        staged = self._source_tree.stage_bytes(raw_patch, base_digest=base_digest)
+        # Only the built-in planner knows how to read an in-memory candidate.
+        # Compilers and external planners always receive a real scratch tree.
+        stage = (
+            self._source_tree.stage_for_plan
+            if not materialize and self._plan_fn is _plan_mod.plan
+            else self._source_tree.stage_bytes
+        )
+        staged = stage(raw_patch, base_digest=base_digest)
         try:
             norm_raw = {validate_rel_path(k): v for k, v in raw_patch.items()}
             old_raw = {p: self._source_tree.read_bytes(p) for p in norm_raw}
@@ -979,8 +990,12 @@ class LiveUpdateManager:
                 roster,
                 records,
             ) = self._stage_and_plan_bytes(
-                base_digest=base_digest, raw_patch=raw_patch, budget=budget
+                base_digest=base_digest,
+                raw_patch=raw_patch,
+                budget=budget,
+                materialize=True,
             )
+            assert isinstance(staged, SourceTree)
             if p.level in (Level.WARM_RESTART, Level.WEIGHT, Level.FULL_RESTART):
                 staged.discard_staged()
                 return LiveUpdateReply(

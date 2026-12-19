@@ -848,6 +848,25 @@ class CustomAllReduceV2:
     # CUDA-graph input registration
     # ------------------------------------------------------------------
 
+    def reset_graph_inputs(self) -> None:
+        """Retire active graph-input registrations and peer IPC/VMM mappings before
+        releasing captured CUDA graphs so repeated graph recaptures never overflow."""
+        if self.disabled:
+            return
+        if self._ipc_manager is not None:
+            self._ipc_manager.destroy()
+        if self._vmm_graph_input_manager is not None:
+            self._vmm_graph_input_manager.close()
+        self._ipc_manager = IPCManager() if self._supports_graph_inputs else None
+        self._vmm_graph_input_manager = VmmGraphInputManager(
+            obj=self,
+            group=self.group,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        self._pending_graph_inputs.clear()
+        self._num_registered_rows = 0
+
     @contextmanager
     def capture(self):
         if self.disabled:
@@ -858,6 +877,9 @@ class CustomAllReduceV2:
         self._in_capture = True
         try:
             yield
+        except Exception:
+            self._pending_graph_inputs.clear()
+            raise
         finally:
             self._in_capture = False
         assert not torch.cuda.is_current_stream_capturing(), (

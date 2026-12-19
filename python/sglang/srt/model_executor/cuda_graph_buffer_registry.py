@@ -33,6 +33,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import dp_capacity_for
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
     share_input_buffer,
@@ -447,6 +448,7 @@ class CudaGraphBufferRegistry:
 
     # ---- per-iter ----------------------------------------------------------
 
+    @live_entry(owner="rank", mode="forward", profile="tensor_compute")
     def fill_from(
         self,
         forward_batch: ForwardBatch,

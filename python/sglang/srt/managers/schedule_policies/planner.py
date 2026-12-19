@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
@@ -220,6 +221,7 @@ class SchedulePlanner:
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def calc_priority(
         self,
         waiting: Iterable[Req],

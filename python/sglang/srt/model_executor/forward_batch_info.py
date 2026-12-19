@@ -62,6 +62,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
     world_dp_gather_enabled,
 )
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
@@ -1901,6 +1902,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 

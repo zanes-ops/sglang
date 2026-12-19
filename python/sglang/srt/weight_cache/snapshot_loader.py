@@ -35,6 +35,7 @@ import torch
 from torch import nn
 
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     DefaultModelLoader,
@@ -628,6 +629,7 @@ class SnapshotLoader(BaseModelLoader):
                 self._loaded_manifest = manifest
         return model
 
+    @record_stage(Stage.WEIGHTS)
     def load_model(
         self, *, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:

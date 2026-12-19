@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -953,6 +954,7 @@ class MambaComponent(TreeComponent):
         else:
             storage.free_state_slots(sub_pool, mamba_value)
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def _select_finished_checkpoint(
         self, req: Req, token_ids_len: int
     ) -> Optional[tuple[int, int]]:
@@ -1039,6 +1041,7 @@ class MambaComponent(TreeComponent):
         req.kv.mamba_prev_track_seqlen = tracked
         req.kv.mamba_last_track_seqlen = token_ids_len
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def prepare_for_caching_req(
         self,
         req: Req,
@@ -1159,6 +1162,7 @@ class MambaComponent(TreeComponent):
             insert_params.mamba_value = mamba_value_donated
             return cache_len
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def cleanup_after_caching_req(
         self,
         req: Req,

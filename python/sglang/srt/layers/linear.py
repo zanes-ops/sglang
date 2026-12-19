@@ -43,6 +43,7 @@ from sglang.srt.layers.parameter import (
 )
 from sglang.srt.layers.utils import pad_or_narrow_weight
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cpu, is_hip, is_npu
 
@@ -377,6 +378,7 @@ class ReplicatedLinear(LinearBase):
         )
         param.data.copy_(loaded_weight)
 
+    @live_entry(owner="rank", mode="forward", profile="tensor_compute")
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
@@ -608,6 +610,7 @@ class ColumnParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_column_parallel_weight(loaded_weight)
 
+    @live_entry(owner="rank", mode="forward", profile="tensor_compute")
     def forward(self, input_):
         bias = self.bias if not self.skip_bias_add else None
 
@@ -1738,6 +1741,7 @@ class RowParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_row_parallel_weight(loaded_weight)
 
+    @live_entry(owner="rank", mode="forward", profile="tensor_compute")
     def forward(
         self,
         input_,

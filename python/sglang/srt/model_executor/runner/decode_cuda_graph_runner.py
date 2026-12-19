@@ -74,6 +74,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -1280,6 +1281,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         return forward_batch, attn_backend, pp_proxy_tensors
 
+    @record_stage(Stage.GRAPHS)
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
@@ -1436,6 +1438,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 )
         _set_capture_attention_variant(None)
 
+    @record_stage(Stage.GRAPHS)
     def capture_one_shape(
         self,
         size: int,

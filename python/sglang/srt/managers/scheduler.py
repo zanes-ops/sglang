@@ -39,6 +39,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.live_update.recorder import Stage, live_entry, record_stage
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -585,6 +586,7 @@ class Scheduler(
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
 
+    @record_stage(Stage.SCHED_INIT)
     def __init__(
         self,
         server_args: ServerArgs,
@@ -1184,6 +1186,7 @@ class Scheduler(
         # This must be called after initialize_moe_config
         self.require_mlp_sync = require_mlp_sync()
 
+    @record_stage(Stage.LOAD_OTHER)
     def init_tp_model_worker(self):
         worker_kwargs = dict(
             server_args=self.server_args,
@@ -1273,6 +1276,7 @@ class Scheduler(
             )
         )
 
+    @record_stage(Stage.POOLS)
     def init_memory_pools(self):
         """Allocate KV cache pools for target and draft workers."""
         self.init_target_memory_pool()
@@ -1289,6 +1293,7 @@ class Scheduler(
             )
             self.draft_worker.init_hicache_draft_plan()
 
+    @record_stage(Stage.BACKENDS)
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
         self.tp_worker.init_attention_backends()
@@ -1298,6 +1303,7 @@ class Scheduler(
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
     @torch.no_grad()
+    @record_stage(Stage.GRAPHS)
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
         self.tp_worker.init_cuda_graphs()
@@ -1331,6 +1337,7 @@ class Scheduler(
         self._served_model_scope = ExitStack()
         self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
+    @record_stage(Stage.POST_CAPTURE)
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
@@ -5185,6 +5192,7 @@ class Scheduler(
         per_rank_cap = max(1, cap // get_parallel().attn_dp_size)
         return min(per_rank_cap, self.max_running_requests)
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def get_admission_cap(self) -> int:
         """The most running requests one running batch admits right now: the
         scheduler's limit, lowered by the pipeline micro-batch size."""
@@ -5320,6 +5328,7 @@ class Scheduler(
             or req.session is not None
         )
 
+    @live_entry(owner="rank", mode="observed", profile="request_local")
     def _coalesce_pending_tokens(self) -> int:
         budget = self.prefill_delayer._coalesce_params.chunk
         pending = 0

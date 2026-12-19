@@ -641,6 +641,32 @@ def record_code_as_data(path: str) -> None:
         _STATE.code_as_data.add(path.removeprefix(_STATE.root))
 
 
+def get_out_dir() -> str | None:
+    return _STATE.out_dir if _STATE else None
+
+
+def record_cuda_jit_spec(sid: str, token: str) -> None:
+    state = _STATE
+    if state is not None:
+        with state.lock:
+            state.kernels.add("cuda_jit:inventory:complete")
+            state.kernels.add(token)
+            if state.sealed:
+                state.flush()
+
+
+def replace_cuda_jit_spec(sid: str, token: str) -> None:
+    state = _STATE
+    if state is not None:
+        prefix = f"cuda_jit:v1:{sid}:"
+        with state.lock:
+            state.kernels = {k for k in state.kernels if not k.startswith(prefix)}
+            state.kernels.add("cuda_jit:inventory:complete")
+            state.kernels.add(token)
+            if state.sealed:
+                state.flush()
+
+
 def snapshot() -> StageRecord | None:
     return _STATE.snapshot() if _STATE else None
 

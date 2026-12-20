@@ -64,6 +64,7 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
+from sglang.srt.live_update.recorder import Stage, live_entry, record_stage
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -324,6 +325,7 @@ class TopKConfig:
     )
 
     @property
+    @live_entry(owner="rank", mode="observed", profile="pure_getter")
     def num_shared_topk_slots(self) -> int:
         return self.shared_experts.num_shared_topk_slots
 
@@ -343,9 +345,13 @@ class TopKConfig:
             dtype,
         )
         if self._correction_bias_cache_key != cache_key:
-            self._correction_bias_dtype_cache = correction_bias.to(dtype=dtype)
-            self._correction_bias_cache_key = cache_key
+            self._cache_correction_bias(correction_bias, dtype, cache_key)
         return self._correction_bias_dtype_cache
+
+    @record_stage(Stage.WEIGHTS)
+    def _cache_correction_bias(self, bias, dtype, cache_key):
+        self._correction_bias_dtype_cache = bias.to(dtype=dtype)
+        self._correction_bias_cache_key = cache_key
 
 
 # -------------------------------- TopKOutput ---------------------------------------

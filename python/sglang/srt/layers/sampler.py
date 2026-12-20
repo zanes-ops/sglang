@@ -24,6 +24,7 @@ from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
 from sglang.srt.layers.sampling_renorm import request_top_p_renorm
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -142,6 +143,7 @@ class Sampler(nn.Module):
 
         self.output_logprob_processor = OutputLogprobProcessor()
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def forward(
         self,
         logits_output: LogitsProcessorOutput,
@@ -353,6 +355,7 @@ class Sampler(nn.Module):
         _trace_e2e_sampler("forward_returned")
         return batch_next_token_ids
 
+    @live_entry(owner="rank", mode="serve", profile="request_local")
     def _sample_from_probs(
         self,
         probs: torch.Tensor,
@@ -827,6 +830,7 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
+@live_entry(owner="rank", mode="observed", profile="request_local")
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
@@ -852,6 +856,7 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 
 
+@live_entry(owner="rank", mode="observed", profile="request_local")
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,

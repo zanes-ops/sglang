@@ -40,6 +40,7 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.live_update.recorder import live_entry
 from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1125,6 +1126,7 @@ class UnifiedCacheLinkerWrapper:
             if all_done:
                 self._finish_prefetch(request, publish=False)
 
+    @live_entry(owner="rank", mode="observed", profile="request_local")
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)
         if state is None:

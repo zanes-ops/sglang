@@ -1,23 +1,35 @@
-"""The level of an edit: what applying it takes, over every process of the engine.
-
-The differ names the changed functions, and the stage records say which stages
-each one ran in, under the same ``"<file>::<qualname>"`` keys. A function takes
-the heaviest level its stages ask for, and an edit the heaviest of its
-functions. Functions executed or registered in the HTTP process take a full
-restart, Detokenizer edits take a warm restart, and WeightCacheDaemon
-edits take ``Level.WEIGHT``.
-"""
+"""Plan all process and artifact obligations before projecting to one restart level."""
 
 from __future__ import annotations
 
 import enum
-from typing import Optional, Sequence
+import hashlib
+import json
+from collections import defaultdict
+from collections.abc import Sequence
 
 import msgspec
-
+from sglang.srt.live_update.contracts import (
+    FORWARD_STAGES,
+    HTTP_ROOTS,
+    STARTUP,
+    Ownership,
+    frozen_entries,
+    ownership,
+    worker_region,
+)
+from sglang.srt.live_update.dependencies import INIT, Dependencies, producer
+from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
+from sglang.srt.live_update.differ import diff_source
+from sglang.srt.live_update.edit_guard import CONSTRUCTORS
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
-from sglang.srt.live_update.source_tree import SourceTree
+from sglang.srt.live_update.source_tree import (
+    InvalidSourcePathError,
+    SourceTree,
+    StaleTreeError,
+    validate_rel_path,
+)
 
 
 class Level(str, enum.Enum):
@@ -55,8 +67,8 @@ STAGE_LEVEL: dict[Stage, Level] = {
 
 class FileChange(msgspec.Struct, frozen=True, kw_only=True):
     path: str  # relative to the sglang package
-    old: Optional[str]  # None for an added file
-    new: Optional[str]  # None for a deleted file
+    old: str | None  # None for an added file
+    new: str | None  # None for a deleted file
 
 
 class FunctionPlan(msgspec.Struct, frozen=True, kw_only=True):
@@ -86,27 +98,458 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     # either makes the level at least WARM_RESTART.
     refused: tuple[str, ...] = ()
     stale: tuple[str, ...] = ()
+    full_restart: bool = False
+    worker_restart: bool = False
+    rebuild_backends: bool = False
+    rebuild_graphs: bool = False
+    diagnostics: tuple[Diagnostic, ...] = ()
+    live_eligible: bool = False
+    fallback_level: Level | None = None
+
+
+class Obligations(msgspec.Struct):
+    """Monotone requirements. Project to the legacy Level only after the union."""
+
+    full_restart: bool = False
+    worker_restart: bool = False
+    reload_weights: bool = False
+    rebuild_backends: bool = False
+    rebuild_graphs: bool = False
+    invalidate_graph_archive: bool = False
+    reenter_event_loop: bool = False
+
+    def require(self, level):
+        if level == Level.FULL_RESTART:
+            self.full_restart = True
+        if level == Level.WEIGHT:
+            self.reload_weights = self.invalidate_graph_archive = True
+        if level in RESTARTS:
+            self.worker_restart = True
+        if level == Level.MODEL_FORWARD:
+            self.rebuild_graphs = self.invalidate_graph_archive = True
+        if level == Level.RUNTIME:
+            self.reenter_event_loop = True
+
+    def observe(self, stages):
+        self.rebuild_backends |= Stage.BACKENDS in stages
+        for stage in stages:
+            self.require(STAGE_LEVEL[stage])
+
+    def merge(self, other):
+        for field in self.__struct_fields__:
+            if getattr(other, field):
+                setattr(self, field, True)
+
+    @property
+    def level(self):
+        for flag, level in (
+            (self.full_restart, Level.FULL_RESTART),
+            (self.reload_weights, Level.WEIGHT),
+            (self.worker_restart, Level.WARM_RESTART),
+            (self.rebuild_graphs, Level.MODEL_FORWARD),
+            (self.reenter_event_loop, Level.RUNTIME),
+        ):
+            if flag:
+                return level
+        return Level.SWAP_ONLY
+
+
+RESTARTS = (Level.WARM_RESTART, Level.WEIGHT, Level.FULL_RESTART)
+_GAP_LEVEL = {
+    ProcessRole.HTTP: Level.FULL_RESTART,
+    ProcessRole.DETOKENIZER: Level.WARM_RESTART,
+    ProcessRole.WEIGHT_DAEMON: Level.WEIGHT,
+    ProcessRole.RANK: Level.WEIGHT,
+}
+
+
+class ApplyDecision(msgspec.Struct, frozen=True):
+    allowed: bool
+    action: str
+    fallback_level: Level | None
+    diagnostics: tuple[Diagnostic, ...]
+
+
+def evaluate_apply_policy(plan: Plan, allow_fallback: bool = False) -> ApplyDecision:
+    """An opt-in permits worker restarts only. Never execute invalid/stale source."""
+    action = "reject"
+    restart = plan.level in RESTARTS
+    categories = {d.category for d in plan.diagnostics}
+    if "INVALID" in categories:
+        action = "fix_source"
+    elif plan.stale or "REFRESH" in categories:
+        action = "refresh"
+    elif plan.full_restart or plan.level == Level.FULL_RESTART:
+        action = "external_cold_start"
+    elif (
+        plan.reload_weights != (plan.level == Level.WEIGHT)
+        or plan.worker_restart != restart
+        or not restart
+        and plan.rebuild_graphs != (plan.level == Level.MODEL_FORWARD)
+        or plan.rebuild_backends
+        and not plan.rebuild_graphs
+    ):
+        action = "reject"
+    elif plan.live_eligible and not (categories or plan.refused or restart):
+        action = "live"
+    elif allow_fallback is True and restart and not plan.live_eligible and plan.fallback_level == plan.level:
+        action = "restart"
+    return ApplyDecision(action in ("live", "restart"), action, plan.fallback_level, plan.diagnostics)
+
+
+def _epoch(records, digest, backend, runtime, expected):
+    roster = sorted(records, key=lambda r: (r.role, r.rank, r.pid))
+    value = [digest, backend, runtime, expected, roster]
+    return hashlib.sha256(msgspec.json.Encoder(order="sorted").encode(value)).hexdigest()
+
+
+class _Evidence:
+    """Shared by capabilities and check. Never take a majority vote over ranks."""
+
+    def __init__(self, records, expected, backend, runtime, paths=None):
+        self.backend = backend
+        self.runtime = runtime
+        self.ranks = [r for r in records if r.is_rank]
+        self.http_files = set()
+        self.http_registered = set()
+        self.errors = []
+        self.stages = {}
+        self.consumers = defaultdict(set)
+        self.data = defaultdict(set)
+        roster = set()
+        daemons = {}
+        for r in records:
+            if r.role == ProcessRole.HTTP:
+                self.http_files.update(r.loaded_files)
+                self.http_registered.update(k.partition("::")[0] for k in r.registered)
+
+            identity = (r.role, r.rank, r.pid, r.generation)
+            if any(e[:2] == identity[:2] for e in roster):
+                self.errors.append((r.role, r.rank, "duplicate process"))
+            roster.add(identity)
+            if r.monitoring_gap or r.coverage_gap or not r.coverage_complete or r.missing:
+                self.errors.append((r.role, r.rank, "coverage gap or missing stage"))
+            rank, daemon = r.is_rank, r.role == ProcessRole.WEIGHT_DAEMON
+            for key, stages in r.functions.items():
+                key = key.partition(".<locals>.")[0]
+                if rank:
+                    self.stages[key] = self.stages[key] | stages if key in self.stages else stages
+                else:
+                    self.consumers[r.role].add(key)
+                if daemon and Stage.WEIGHTS in stages:
+                    daemons[r.rank] = r
+            for key in r.registered:
+                self.consumers[r.role].add(key.split(".<locals>.")[0])
+            for key in r.code_as_data:
+                self.data[key.split("::")[0]].add(r.role)
+        self.grants = frozen_entries(records, self.stages, paths)
+        for spec in expected:
+            if not any(actual[: len(spec)] == spec for actual in roster):
+                self.errors.append((*spec[:2], "missing or replaced process"))
+        for r in self.ranks:
+            ipc = any(k.startswith("srt/weight_cache/") and k.endswith(".load_model") for k in r.functions)
+            if ipc or r.weight_manifest_version:
+                daemon = daemons.get(r.rank)
+                if (
+                    not daemon
+                    or daemon.generation != r.generation
+                    or daemon.weight_manifest_version != r.weight_manifest_version
+                ):
+                    self.errors.append((r.role, r.rank, "unverified weight daemon"))
+
+    def costs(self, path, name, local=True):
+        key = f"{path}::{name}"
+        consumers = self.consumers
+        ob, reasons = Obligations(), []
+        stages = self.stages.get(key, {})
+        # A separate launcher's startup warmup is not a call-site observation
+        # of the edited function. Weight and parent provenance still propagate.
+        if stages:
+            ob.observe(stages if local else stages.keys() & {Stage.WEIGHTS, Stage.SERVE, *FORWARD_STAGES})
+        if (
+            producer(path, name)
+            or key in consumers[ProcessRole.WEIGHT_DAEMON]
+            or path.startswith("srt/model_loader/")
+        ):
+            ob.require(Level.WEIGHT)
+        if ob.reload_weights:
+            reasons.append("LU_WEIGHT_DEPENDENCY")
+        parent = ownership(path) == Ownership.PARENT_OWNED if local else path.startswith(HTTP_ROOTS)
+        if parent or key in consumers[ProcessRole.HTTP] or "BootstrapServer" in name:
+            ob.require(Level.FULL_RESTART)
+            reasons.append("LU_PARENT_CONSUMER")
+        if name == INIT or local and name.split(".")[-1] in CONSTRUCTORS:
+            ob.require(Level.WARM_RESTART)
+            reasons.append("LU_DERIVED_STATE")
+        if key in consumers[ProcessRole.DETOKENIZER]:
+            ob.require(Level.WARM_RESTART)
+        if ob.worker_restart and not reasons:
+            reasons.append("LU_RESTART_REQUIRED")
+        return ob, reasons
+
+    def entry(self, key, kernel=False):
+        """Eligibility is the same for discovery and actual planning."""
+        path, symbol = key.split("::", 1)
+        ob, reasons = self.costs(path, symbol)
+        grant = self.grants.get(key)
+        stages = self.stages.get(key, {})
+        if kernel:
+            ob.require(Level.RUNTIME)
+            ob.require(Level.MODEL_FORWARD)
+        elif not grant or not worker_region(path, symbol):
+            reasons.append("LU_NOT_ALLOWLISTED")
+        elif grant.mode != "observed":
+            ob.require(Level.RUNTIME if grant.mode == "serve" else Level.MODEL_FORWARD)
+        elif not stages.keys() & FORWARD_STAGES and not reasons:
+            reasons.append("LU_RESTART_REQUIRED")
+        if producer(path):
+            ob.require(Level.WEIGHT)
+            reasons.append("LU_WEIGHT_DEPENDENCY")
+        if path.endswith(STARTUP):
+            reasons.append("LU_RESTART_REQUIRED")
+        if (kernel or grant and grant.mode == "observed") and not stages:
+            reasons.append("LU_NOT_OBSERVED")
+        if (ob.reenter_event_loop and not self.runtime) or (ob.rebuild_graphs and not self.backend):
+            reasons.append("LU_RESTART_REQUIRED")
+        if reasons:
+            ob.require(Level.WARM_RESTART)
+        return ob, reasons
+
+
+class _Planner:
+    def __init__(self, evidence, kernels):
+        self.e = evidence
+        self.kernels = kernels
+        self.ob = Obligations()
+        self.issues = {}
+        self.refused = []
+        self.functions = []
+        self.families = set()
+        self.resolved = {}
+        for role, rank, error in evidence.errors:
+            self.reject("LU_PROVENANCE_GAP", level=_GAP_LEVEL[role], detail=f"{role.value}[{rank}] {error}")
+
+    def reject(self, code, path="", symbol="", level=Level.WARM_RESTART, detail=""):
+        self.ob.require(level)
+        self.issues[code, path, symbol, detail] = None
+
+    def consumers(self, keys):
+        blocked = False
+        for key in keys:
+            # Two headers can reach the same launcher. Merge once but block both.
+            if key not in self.resolved:
+                ob, reasons = self.e.costs(*key)
+                self.resolved[key] = ob.worker_restart
+                if ob.worker_restart or ob.rebuild_graphs or ob.reenter_event_loop:
+                    self.ob.merge(ob)
+                for reason in reasons:
+                    self.reject(reason, key[0], key[1])
+            blocked |= self.resolved[key]
+        return blocked
+
+    def native(self, change, deps):
+        p = change.path
+        if p.endswith(".json"):
+            if change.new is not None:
+                try:
+                    json.loads(change.new)
+                except ValueError as exc:
+                    self.reject("LU_INVALID_SOURCE", p, detail=str(exc))
+            self.reject("LU_RESTART_REQUIRED", p)
+        elif p.endswith((".cu", ".cuh", ".h", ".hpp")) and p.startswith("kernels/jit/"):
+            blocked = self.consumers(deps.affected(p))
+            if change.old is None or change.new is None:
+                self.reject("LU_FILE_ADDED_DELETED", p)
+            elif not blocked and not self.e.data[p]:
+                families = {
+                    (p, a.family)
+                    for a in self.kernels
+                    if a.family and a.owns(p) and p.endswith((".cu", ".cuh"))
+                }
+                if families and deps.tree and deps.tree.read_bytes(p) is not None:
+                    self.families.update(families)
+                    self.ob.require(Level.MODEL_FORWARD)
+                    self.ob.require(Level.RUNTIME)
+                else:
+                    self.reject("LU_KERNEL_UNCERTIFIED", p)
+        else:
+            self.reject("LU_KERNEL_UNCERTIFIED", p, level=Level.FULL_RESTART)
+
+    def file(self, change, deps):
+        path, e = change.path, self.e
+        owner = ownership(path)
+        for role in e.data[path]:
+            self.reject("LU_DERIVED_STATE", path, level=_GAP_LEVEL[role], detail="source consumed as data")
+        if path.endswith((".md", ".rst")) or path.rpartition("/")[2] in {"LICENSE", "AUTHORS", "README"}:
+            self.reject("LU_RESTART_REQUIRED", path)
+            return
+        diff = diff_source(change.old, change.new) if path.endswith(".py") else None
+        if diff and not (diff.symbols or diff.issues or diff.imports or path.startswith("srt/entrypoints/")):
+            return
+        self.ob.invalidate_graph_archive = True
+        added_file = change.old is None or change.new is None
+        if diff:
+            self.refused.extend(f"{path}::{reason}" for reason in diff.refused)
+            for code, symbol in diff.issues:
+                self.reject(
+                    code,
+                    path,
+                    symbol,
+                    Level.FULL_RESTART if code == "LU_POLICY_CHANGED" else Level.WARM_RESTART,
+                )
+        if owner == Ownership.INDEPENDENT or path.startswith("srt/live_update/"):
+            self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+            return
+        if owner == Ownership.PARENT_OWNED:
+            if (
+                path == "srt/environ.py"
+                and not added_file
+                and not any(c == "LU_INVALID_SOURCE" for c, _ in diff.issues)
+                and deps.worker_env(change)
+            ):
+                self.reject("LU_RESTART_REQUIRED", path)
+                return
+            self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+        if owner == Ownership.UNKNOWN:
+            self.reject("LU_UNKNOWN_OWNER", path, level=Level.FULL_RESTART)
+            if path.startswith(("srt/", "kernels/")):
+                self.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
+        if owner in (Ownership.DETOK_PRIVATE, Ownership.DEVELOPMENT):
+            self.reject("LU_RESTART_REQUIRED", path)
+        if producer(path, file_change=added_file):
+            self.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
+        if not diff:
+            return self.native(change, deps)
+        if path.startswith("srt/models/") and diff.added:
+            self.reject("LU_NEW_HELPER", path)
+        if (
+            owner == Ownership.SHARED_MODULE
+            and path in e.http_files
+            and (added_file or any("." in s and not worker_region(path, s) for s in diff.symbols))
+        ):
+            self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+        for item in diff.imports:
+            module = item.module.removeprefix("sglang.").replace(".", "/")
+            if not all(
+                {module + ".py", module + "/__init__.py"}.intersection(r.loaded_files) for r in e.ranks
+            ):
+                self.reject("LU_IMPORT_NOT_READY", path, item.bound_name)
+        if (diff.structural or diff.imports) and path in e.http_registered:
+            self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+        self.consumers(deps.affected(path, diff.symbols))
+        helpers = {f.qualname for f in diff.added}
+        families = dict(diff.kernel_functions)
+        for name in diff.symbols:
+            if name in helpers:
+                continue
+            key = f"{path}::{name}"
+            family = families.get(name)
+            local, reasons = e.entry(key, name in diff.kernel_symbols)
+            if family:
+                if not any(a.family == family and a.owns(path) for a in self.kernels):
+                    reasons.append("LU_KERNEL_UNCERTIFIED")
+                elif not reasons:
+                    self.families.add((path, family))
+            for reason in reasons:
+                self.reject(reason, path, name)
+            self.ob.merge(local)
+            if name not in diff.kernel_symbols:
+                self.functions.append(
+                    FunctionPlan(
+                        function=key,
+                        stages=e.stages.get(key, {}),
+                        level=local.level,
+                        swappable=name in diff.changed and not reasons,
+                    )
+                )
+
+    def finish(self):
+        ob = self.ob
+        if ob.reenter_event_loop and not self.e.runtime or ob.rebuild_graphs and not self.e.backend:
+            self.reject(
+                "LU_RESTART_REQUIRED",
+                detail="runtime re-entry or graph rebuild unavailable",
+            )
+        if ob.worker_restart and not self.issues:
+            self.reject("LU_RESTART_REQUIRED", detail="dependent startup state")
+        invalid = any(REFUSAL_CODES[k[0]]["category"] in ("INVALID", "REFRESH") for k in self.issues)
+        fallback = ob.level if ob.level in RESTARTS and not invalid else None
+        diagnostics = tuple(diagnostic(*k, fallback) for k in self.issues)
+        rerun = ()
+        if ob.level == Level.MODEL_FORWARD:
+            rerun = (Stage.BACKENDS, Stage.GRAPHS) if ob.rebuild_backends else (Stage.GRAPHS,)
+        return Plan(
+            level=ob.level,
+            rerun=rerun,
+            functions=tuple(self.functions),
+            kernel_paths=tuple(sorted({p for p, _ in self.families})),
+            kernel_families=tuple(sorted(self.families)),
+            **msgspec.to_builtins(ob),
+            diagnostics=diagnostics,
+            fallback_level=fallback,
+            live_eligible=not diagnostics and ob.level not in RESTARTS,
+            refused=tuple(self.refused),
+            stale=tuple(d.reason for d in diagnostics if d.category == "REFRESH"),
+        )
 
 
 def plan(
     changes: Sequence[FileChange],
     records: Sequence[StageRecord],
-    source_tree: Optional[SourceTree] = None,
+    source_tree: SourceTree | None = None,
     kernels: Sequence[KernelAdapter] = (),
-    expected_processes: Sequence[
-        tuple[ProcessRole, int] | tuple[ProcessRole, int, int, int]
-    ] = (),
+    expected_processes: Sequence[tuple[ProcessRole, int] | tuple[ProcessRole, int, int, int]] = (),
     weight_changed: bool = False,
     forward_changed: bool = False,
     backend_certified: bool = False,
     allow_live_runtime: bool = False,
+    *,
+    base_digest: str | None = None,
+    capability_epoch: str | None = None,
 ) -> Plan:
-    """Plan ``changes`` against the stage records of every process of the engine.
-
-    Unions observed stage records, artifact provenance, and static consumers to
-    pick the heaviest required ``Level`` plus orthogonal flags
-    (``reload_weights``, ``invalidate_graph_archive``, ``reenter_event_loop``).
-    Escalates conservatively to ``WARM_RESTART`` when ``allow_live_runtime`` or
-    ``backend_certified`` is False, or when a file is refused or unowned.
-    """
-    raise NotImplementedError
+    """Check trusted active/candidate pairs. Re-run against fresh evidence before commit."""
+    flags = backend_certified, allow_live_runtime
+    evidence = _Evidence(records, expected_processes, *flags, paths={c.path for c in changes})
+    planner = _Planner(evidence, kernels)
+    if weight_changed:
+        planner.reject("LU_WEIGHT_DEPENDENCY", level=Level.WEIGHT)
+    planner.ob.invalidate_graph_archive |= forward_changed
+    try:
+        if source_tree:
+            source_tree.verify_staged()
+        pinned = base_digest is not None or capability_epoch is not None
+        if pinned:
+            digest = source_tree.active_digest() if source_tree else ""
+            epoch = _epoch(records, digest, *flags, expected_processes)
+            if base_digest not in (None, digest) or capability_epoch not in (None, epoch):
+                planner.reject("LU_STALE_CAPABILITY", detail="Digest or capability epoch changed")
+        valid = {}
+        for change in changes:
+            try:
+                path = validate_rel_path(change.path)
+            except InvalidSourcePathError as exc:
+                planner.reject("LU_INVALID_SOURCE", detail=str(exc))
+                continue
+            if path in valid or change.old is change.new is None:
+                planner.reject("LU_INVALID_SOURCE", path)
+                if ownership(path) in (Ownership.PARENT_OWNED, Ownership.INDEPENDENT):
+                    planner.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+                if producer(path):
+                    planner.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
+            elif change.old != change.new:
+                valid[path] = change
+        if source_tree:
+            source_tree.verify_changes(valid, pinned=pinned)
+        if valid:
+            if not evidence.ranks:
+                planner.reject("LU_PROVENANCE_GAP", level=Level.WEIGHT, detail="missing rank records")
+            deps = Dependencies.for_patch(source_tree, tuple(valid.values()))
+            for change in valid.values():
+                planner.file(change, deps)
+        if source_tree:
+            source_tree.verify_staged()
+    except StaleTreeError as exc:
+        planner.reject("LU_STALE_CAPABILITY", detail=str(exc))
+    except (InvalidSourcePathError, UnicodeError, OSError) as exc:
+        planner.reject("LU_INVALID_SOURCE", detail=str(exc))
+    return planner.finish()

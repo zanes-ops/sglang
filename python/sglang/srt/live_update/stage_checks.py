@@ -8,8 +8,8 @@ separate registration here.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Iterator, Mapping, Optional, Sequence
 
 from sglang.srt.live_update.plan import STAGE_LEVEL, Level
 from sglang.srt.live_update.recorder import (
@@ -51,6 +51,7 @@ _OVERLAP_BOUNDARIES = (
 # Independent expectations for the boundaries checked below. Iterating just
 # STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
 _REQUIRED_MARKERS = {
+    **STAGE_MARKERS,
     **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
@@ -104,8 +105,7 @@ def _iter_immediate_calls(
             if node.generators:
                 stack.append(node.generators[0].iter)
             continue
-        for child in reversed(list(ast.iter_child_nodes(node))):
-            stack.append(child)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _call_receiver_and_name(func: ast.expr) -> tuple[str, str]:
@@ -201,7 +201,7 @@ def _check_init_model_worker(
 
 
 def check_stage_markers(
-    sglang_root: Optional[Path] = None,
+    sglang_root: Path | None = None,
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
     extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
 ) -> tuple[str, ...]:
@@ -238,6 +238,21 @@ def check_stage_markers(
             errors.append(
                 f"Synchronous marker callable not found: {rel_path}::{pattern}"
             )
+        stage = markers.get((rel_path, pattern))
+        if stage is None:
+            continue
+        expected = f"record_stage(Stage.{stage.name})"
+        for name, fn in parsed[fp].items():
+            if name == pattern or (
+                pattern.startswith("*.") and name.endswith(pattern[1:])
+            ):
+                decorators = [
+                    ast.unparse(d)
+                    for d in fn.decorator_list
+                    if isinstance(d, ast.Call) and ast.unparse(d.func) == "record_stage"
+                ]
+                if decorators != [expected]:
+                    errors.append(f"{rel_path}::{name} requires @{expected}")
 
     lmu_fp = root / LOAD_MODEL_UTILS
     if lmu_fp in parsed:

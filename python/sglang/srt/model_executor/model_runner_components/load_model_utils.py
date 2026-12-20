@@ -28,6 +28,7 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.model_loader.loader import get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -371,6 +372,7 @@ def maybe_enable_ipc_weight_cache(
         load_config.load_format = LoadFormat.IPC_CACHE
 
 
+@record_stage(Stage.WEIGHTS)
 def load_model_with_memory_saver(
     *,
     model_config: ModelConfig,

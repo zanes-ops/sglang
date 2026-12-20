@@ -1,25 +1,26 @@
-"""Stage recorder: which startup stages each function ran in, per process.
+"""Record startup and scoped builds with CPython 3.12+ monitoring.
 
-A stage is open while its marker function runs. Every function that starts
-while it is open is filed under it, however many calls lie in between, so the
-planner needs no call graph.
-
-Recording uses ``sys.monitoring`` (Python 3.12+): external libraries return
-``DISABLE`` on first hit, startup stages re-arm across transitions, and general
-monitoring disarms after controlled warmup via ``disarm()`` for 0% steady-state
-serving overhead (retaining the sealed ``StageRecord`` for ``snapshot()``, with
-``capture_scope()`` for explicit serving-time captures/rebuilds and optional
-continuous diagnostic mode).
-
-This module imports nothing from sglang: a ``sitecustomize`` shim loads it by
-path and arms it before the engine is imported.
+Loadable by path before engine imports. No global serving callbacks after
+finish_warmup. Only unobserved, declared entries get a one-shot local probe.
 """
 
 from __future__ import annotations
 
+import _thread
+import asyncio
 import contextlib
+import contextvars
 import enum
-from typing import Iterator, Optional, Sequence
+import inspect
+import os
+import sys
+import threading
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import wraps
+from multiprocessing.process import BaseProcess
+from pathlib import Path
+from types import MappingProxyType
 
 import msgspec
 
@@ -79,12 +80,60 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (SCHED, "Scheduler.init_all_attention_backends"): Stage.BACKENDS,
     (SCHED, "Scheduler.init_all_cuda_graphs"): Stage.GRAPHS,
     (SCHED, "Scheduler.init_model_worker"): Stage.POST_CAPTURE,
-    # Entered again by the event-loop supervisor; what runs before it stays SCHED_INIT.
-    (SCHED, "_dispatch_event_loop_once"): Stage.SERVE,
+    (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
+    (RUNNER, "ModelRunner.init_decode_cuda_graph"): Stage.GRAPHS,
+    (RUNNER, "ModelRunner.init_prefill_cuda_graph"): Stage.GRAPHS,
+    ("srt/layers/cp/base.py", "init_cp_strategy"): Stage.CONSTRUCT,
+    (
+        "srt/layers/moe/token_dispatcher/standard.py",
+        "StandardDispatcher._build_local_expert_mapping",
+    ): Stage.CONSTRUCT,
+    (
+        "srt/layers/moe/flashinfer_megamoe.py",
+        "_ensure_flashinfer_megamoe_layer",
+    ): Stage.CONSTRUCT,
+    ("srt/layers/moe/topk.py", "TopKConfig._cache_correction_bias"): Stage.WEIGHTS,
+    ("srt/weight_cache/snapshot_loader.py", "SnapshotLoader.load_model"): Stage.WEIGHTS,
+    (
+        "srt/model_executor/model_runner_components/attention_backend_setup.py",
+        "build_attention_backends",
+    ): Stage.BACKENDS,
+    **{
+        (
+            "srt/model_executor/model_runner_components/weight_updater.py",
+            "WeightUpdater." + method,
+        ): Stage.WEIGHTS
+        for method in (
+            "update_weights_from_disk",
+            "begin_weight_update",
+            "end_weight_update",
+            "load_weights_from_distributed",
+            "update_weights_from_tensor",
+            "update_weights_from_ipc",
+        )
+    },
+    **{
+        ("srt/model_executor/runner/" + module + ".py", name): Stage.GRAPHS
+        for module, name in (
+            ("decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture"),
+            ("decode_cuda_graph_runner", "DecodeCudaGraphRunner.capture_one_shape"),
+            ("prefill_cuda_graph_runner", "PrefillCudaGraphRunner.capture"),
+            ("prefill_cuda_graph_runner", "PrefillCudaGraphRunner.capture_one_shape"),
+            ("row_bucket_graph_runner", "RowBucketGraphRunner._capture"),
+            ("metadata_glue_graph", "MetadataGlueGraph._capture"),
+        )
+    },
 }
 # A process that runs this is a rank.
 WORKER_MARKER = (SCHED, "Scheduler.init_model_worker")
 FORWARD_MARKER = (RUNNER, "ModelRunner.forward")
+
+
+class LiveEntry(msgspec.Struct, frozen=True):
+    owner: str
+    mode: str
+    profile: str
+    rewrite_hints: tuple[str, ...] = ()
 
 
 class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
@@ -115,59 +164,453 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     # Stages of STAGE_MARKERS that a serving rank never opened: the table is stale.
     missing: tuple[Stage, ...] = ()
 
+    coverage_gap: bool = False
+    # None denotes pre-allowlist records. Empty means no startup grants.
+    live_entries: dict[str, LiveEntry] | None = None
+    resource_epoch: int = 0
+
     @property
     def is_rank(self) -> bool:
         return self.role == ProcessRole.RANK
 
 
+_SCOPES = contextvars.ContextVar("live_update_scopes", default=())
+_REQUIRED = (
+    Stage.SCHED_INIT,
+    Stage.POST_CAPTURE,
+    Stage.LOAD_OTHER,
+    Stage.POOLS,
+    Stage.WEIGHTS,
+    Stage.BACKENDS,
+    Stage.GRAPHS,
+)
+_RESOURCES = {Stage.WEIGHTS, Stage.BACKENDS, Stage.GRAPHS, Stage.POOLS}
+_STATE = None
+
+
+def live_entry(*, owner: str, mode: str, profile: str = "", rewrite_hints=()):
+    """Metadata only. Importing a candidate after seal cannot register new grants."""
+    if owner != "rank" or mode not in ("serve", "forward", "observed"):
+        raise ValueError((owner, mode))
+    contract = LiveEntry(owner, mode, profile, tuple(rewrite_hints))
+
+    def decorate(fn):
+        fn.__live_entry__ = contract
+        state = _STATE
+        if state and not state.sealed:
+            key = state.key(fn.__code__)
+            if key:
+                state.entries[key] = contract
+                state.codes[fn.__code__] = key
+        return fn
+
+    return decorate
+
+
+def record_stage(stage: Stage):
+    def decorate(fn):
+        if (
+            inspect.isgeneratorfunction(fn)
+            or inspect.iscoroutinefunction(fn)
+            or inspect.isasyncgenfunction(fn)
+        ):
+            raise TypeError("Expected synchronous resource builder")
+
+        @wraps(fn)
+        def build(*args, **kwargs):
+            if _STATE is None or not _STATE.armed:
+                return fn(*args, **kwargs)
+            with capture_scope(stage):
+                return fn(*args, **kwargs)
+
+        return build
+
+    return decorate
+
+
+# Return events on submission work even for bound methods saved before arm().
+_SUBMIT = (
+    threading.Thread.start.__code__,
+    BaseProcess.start.__code__,
+    ThreadPoolExecutor.submit.__code__,
+    ProcessPoolExecutor.submit.__code__,
+    asyncio.BaseEventLoop.create_task.__code__,
+    asyncio.BaseEventLoop.call_at.__code__,
+    asyncio.BaseEventLoop.call_soon.__code__,
+    asyncio.BaseEventLoop.call_soon_threadsafe.__code__,
+    asyncio.run_coroutine_threadsafe.__code__,
+)
+
+
+class _Scope:
+    def __init__(self, stage):
+        self.stage = stage
+        self.pending = []
+
+    def escaped(self):
+        for work in self.pending:
+            if isinstance(work, (threading.Thread, BaseProcess)):
+                if not getattr(work, "_closed", False) and work.is_alive():
+                    return True
+            elif isinstance(work, asyncio.Handle):
+                loop = work._loop
+                if not work.cancelled() and (work in loop._ready or work in loop._scheduled):
+                    return True
+            elif not work.done():
+                return True
+        return False
+
+
+class _RecorderState:
+    def __init__(self, out_dir, pkg_root):
+        self.root = str(Path(pkg_root).resolve()) + os.sep
+        self.out_dir = out_dir
+        self.lock = threading.RLock()
+        self.armed = True
+        self.sealed = self.gap = self.startup = False
+        self.generation = int(os.environ.get("SGLANG_LIVE_UPDATE_GEN") or 0)
+        self.rank = self.epoch = 0
+        self.role = self.tool_id = None
+        self.active = set()
+        self.completed = set()
+        self.functions = {}
+        self.registered = set()
+        self.code_as_data = set()
+        self.kernels = set()
+        self.entries = {}
+        self.codes = {}
+
+    def key(self, code):
+        if code and code.co_filename.startswith(self.root):
+            path = code.co_filename[len(self.root) :]
+            if not path.startswith("srt/live_update/"):
+                return f"{path}::{code.co_qualname}"
+
+    def scopes(self):
+        # Context follows async submissions. Only untagged pool threads
+        # need conservative attribution to all concurrent builders.
+        stack = _SCOPES.get()
+        if not stack and self.active:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return tuple(self.active)
+        return stack
+
+    def stages(self):
+        if self.active:
+            scopes = self.scopes()
+            if not _SCOPES.get():
+                return {s.stage for s in scopes}
+            return {scopes[-1].stage} | {s.stage for s in scopes if s.stage in _RESOURCES}
+        if self.role == ProcessRole.RANK and Stage.SCHED_INIT in self.completed:
+            # During controlled warmup a helper inherits the nearest declared
+            # entry, including calls nested inside ModelRunner.forward.
+            frame = sys._getframe(2)
+            while frame:
+                grant = self.entries.get(self.codes.get(frame.f_code))
+                if grant and grant.mode != "observed":
+                    return {Stage.FWD if grant.mode == "forward" else Stage.SERVE}
+                frame = frame.f_back
+            return {Stage.SERVE}
+        return {Stage.BOOT}
+
+    def submitted(self, code, offset, result):
+        with self.lock:
+            if not self.active or not (scopes := self.scopes()):
+                return
+            if code in (threading.Thread.start.__code__, BaseProcess.start.__code__):
+                result = sys._getframe(1).f_locals["self"]
+                # Thread pool workers may outlive their submitted futures.
+                if getattr(result, "_target", None) is sys.modules["concurrent.futures.thread"]._worker:
+                    return
+            elif isinstance(result, asyncio.Handle):
+                # Direct Task(coro) also schedules a step via call_soon. The
+                # handle can drain while its owning task is still suspended.
+                task = getattr(result._callback, "__self__", None)
+                # A task_wakeup callback resumes an existing waiter, often
+                # the builder itself. Only a first step denotes a new Task.
+                if (
+                    isinstance(task, asyncio.Task)
+                    and task._fut_waiter is None
+                    and task is not asyncio.current_task(loop=result._loop)
+                ):
+                    result = task
+            for scope in scopes:
+                scope.pending.append(result)
+
+    def on_call(self, code, offset, target, arg):
+        # The low-level API returns only an id, so there is no join proof.
+        # Thread.start itself is accounted for by submitted().
+        if target is _thread.start_new_thread and code is not threading.Thread.start.__code__:
+            with self.lock:
+                if self.active and self.scopes():
+                    self.gap = True
+
+    def watch_raw_threads(self, enabled):
+        mon = sys.monitoring
+        events = mon.get_events(self.tool_id)
+        mon.set_events(
+            self.tool_id,
+            events | mon.events.CALL if enabled else events & ~mon.events.CALL,
+        )
+
+    def record_jit(self, jit, seen):
+        if id(jit) in seen:
+            return
+        seen.add(id(jit))
+        fn = getattr(jit, "fn", None)
+        key = self.key(getattr(fn, "__code__", None))
+        if key:
+            self.kernels.add(key)
+            self.record(key, self.stages())
+            for name in fn.__code__.co_names:
+                helper = fn.__globals__.get(name)
+                if isinstance(helper, type(jit)):
+                    self.record_jit(helper, seen)
+
+    def record(self, key, stages):
+        if not stages:
+            return
+        hits = self.functions.setdefault(key, {})
+        for stage in stages:
+            if stage not in hits:
+                chain = []
+                frame = sys._getframe(2)
+                while frame and len(chain) < 6:
+                    caller = self.key(frame.f_code)
+                    if caller and caller != key:
+                        chain.append(caller)
+                    frame = frame.f_back
+                hits[stage] = tuple(chain)
+
+    def on_start(self, code, offset):
+        name = code.co_qualname
+        if name == "JITFunction.run":
+            self.record_jit(sys._getframe(1).f_locals["self"], set())
+        if name in ("APIRouter.add_api_route", "signature", "getsource"):
+            args = sys._getframe(1).f_locals
+            fn = args.get({"getsource": "object", "signature": "obj"}.get(name, "endpoint"))
+            if inspect.isfunction(fn) or inspect.ismethod(fn):
+                ref = self.key(fn.__code__)
+                if ref:
+                    (self.registered if name.startswith("APIRouter") else self.code_as_data).add(ref)
+        key = self.key(code)
+        if not key:
+            return
+        with self.lock:
+            if not self.active and not self.startup:
+                # One-shot local probe. Never infer activation from module import.
+                if code not in self.codes or self.tool_id is None:
+                    return
+                mode = self.entries[key].mode
+                self.record(key, {Stage.SERVE if mode == "serve" else Stage.FWD})
+                # DISABLE also suppresses later *global* build events at this
+                # instruction. Remove only our local subscription.
+                sys.monitoring.set_local_events(self.tool_id, code, 0)
+                return
+            self.record(key, self.stages())
+
+    def monitor(self, enable):
+        mon = sys.monitoring
+        if self.tool_id is None:
+            if not enable:
+                return
+            for tid in (3, 4, 2):
+                try:
+                    mon.use_tool_id(tid, "sglang.live_update")
+                    break
+                except ValueError:
+                    continue
+            else:
+                self.gap = True
+                raise RuntimeError("No monitoring tool available")
+            self.tool_id = tid
+            mon.register_callback(tid, mon.events.PY_START, self.on_start)
+            mon.register_callback(tid, mon.events.PY_RESUME, self.on_start)
+            mon.register_callback(tid, mon.events.PY_RETURN, self.submitted)
+            mon.register_callback(tid, mon.events.CALL, self.on_call)
+        tid = self.tool_id
+        mon.set_events(tid, (mon.events.PY_START | mon.events.PY_RESUME) if enable else 0)
+        for code in _SUBMIT:
+            mon.set_local_events(tid, code, mon.events.PY_RETURN if enable else 0)
+        probing = False
+        for code, key in self.codes.items():
+            probe = (
+                not enable
+                and self.armed
+                and self.role == ProcessRole.RANK
+                and key not in self.functions
+                and self.entries[key].mode != "observed"
+            )
+            mon.set_local_events(tid, code, mon.events.PY_START if probe else 0)
+            probing |= probe
+        if not enable and not probing:
+            for event in (
+                mon.events.PY_START,
+                mon.events.PY_RESUME,
+                mon.events.PY_RETURN,
+                mon.events.CALL,
+            ):
+                mon.register_callback(tid, event, None)
+            mon.free_tool_id(tid)
+            self.tool_id = None
+
+    def snapshot(self):
+        with self.lock:
+            required = {
+                ProcessRole.RANK: _REQUIRED,
+                ProcessRole.WEIGHT_DAEMON: (Stage.WEIGHTS,),
+            }
+            missing = tuple(s for s in required.get(self.role, ()) if s not in self.completed)
+            loaded = {k.split("::")[0] for k in self.functions.keys() | self.entries.keys()}
+            for module in sys.modules.copy().values():
+                if isinstance(module, type(sys)):
+                    path = vars(module).get("__file__")
+                    if isinstance(path, str) and path.startswith(self.root):
+                        loaded.add(path[len(self.root) :])
+            return StageRecord(
+                role=self.role or ProcessRole.HTTP,
+                pid=os.getpid(),
+                rank=self.rank,
+                generation=self.generation,
+                missing=missing,
+                coverage_complete=self.sealed
+                and self.role is not None
+                and not (missing or self.active or self.gap),
+                monitoring_gap=self.gap,
+                coverage_gap=self.gap,
+                resource_epoch=self.epoch,
+                functions={k: dict(v) for k, v in self.functions.items()},
+                loaded_files=tuple(sorted(loaded)),
+                registered=tuple(sorted(self.registered)),
+                code_as_data=tuple(sorted(self.code_as_data)),
+                loaded_kernels=tuple(sorted(self.kernels)),
+                live_entries=self.entries.copy(),
+            )
+
+    def flush(self):
+        if self.out_dir:
+            path = Path(self.out_dir, f"record-{os.getpid()}.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(msgspec.json.encode(self.snapshot()))
+            tmp.replace(path)
+
+
 def arm(out_dir: str) -> None:
-    """Start recording this process; its record is kept up to date in ``out_dir``."""
-    raise NotImplementedError
+    global _STATE
+    if not hasattr(sys, "monitoring"):
+        raise RuntimeError("Live update requires Python 3.12+")
+    if _STATE is not None:
+        _STATE.armed = True
+        return
+    # A sitecustomize launcher may have loaded this module by file path.
+    # Engine decorators must refer to the very same recorder.
+    module = sys.modules.setdefault("sglang.srt.live_update.recorder", sys.modules[__name__])
+    if module is not sys.modules[__name__]:
+        raise RuntimeError("A different recorder is already imported")
+    root = os.environ.get("SGLANG_LIVE_UPDATE_PKG_ROOT") or Path(__file__).resolve().parents[2]
+    state = _RecorderState(out_dir, root)
+    state.gap = any("sglang." + p[:-3].replace("/", ".") in sys.modules for p, _ in STAGE_MARKERS)
+    _STATE = state
+    state.startup = True
+    state.monitor(True)
+
+
+def _current():
+    if _STATE is None:
+        raise RuntimeError("Recorder not armed")
+    return _STATE
+
+
+def bind_process(role: ProcessRole, rank: int = 0) -> None:
+    state = _current()
+    state.role, state.rank = role, rank
+
+
+def generation() -> int:
+    return _current().generation
+
+
+def finish_warmup() -> bool:
+    if _STATE is None:
+        return False
+    state = _STATE
+    with state.lock:
+        state.startup = False
+        if not state.sealed:
+            state.entries = MappingProxyType(state.entries.copy())
+            state.sealed = True
+        if not state.active:
+            state.monitor(False)
+        state.flush()
+        return state.snapshot().coverage_complete
 
 
 def disarm() -> None:
-    """Tear down general ``sys.monitoring`` callbacks after warmup while keeping
-    the sealed ``StageRecord`` available to ``snapshot()`` and ``capture_scope()``."""
-    raise NotImplementedError
+    if _STATE is not None:
+        state = _STATE
+        with state.lock:
+            state.armed = state.startup = False
+            state.gap = True
+            state.monitor(False)
+            state.flush()
 
 
 @contextlib.contextmanager
 def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
-    """Record an explicit serving-time capture or rebuild under ``stage``.
+    state = _STATE
+    if state is None:
+        yield
+        return
+    scope = _Scope(stage)
+    with state.lock:
+        if not state.active:
+            if not state.startup:
+                state.monitor(True)
+            state.watch_raw_threads(True)
+        token = _SCOPES.set((*state.scopes(), scope))
+        state.active.add(scope)
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        _SCOPES.reset(token)
+        with state.lock:
+            state.active.remove(scope)
+            state.gap |= not complete or scope.escaped()
+            scope.pending.clear()
+            if complete:
+                state.completed.add(stage)
+            state.epoch += 1
+            if not state.active and state.tool_id is not None:
+                state.watch_raw_threads(False)
+                if not state.startup:
+                    state.monitor(False)
+                    if state.sealed:
+                        state.flush()
 
-    Records dependencies independently of serving-time ``DISABLE`` suppression,
-    restores the enclosing thread/task scope on normal exit or unwind, and makes
-    the recorded evidence visible to subsequent ``snapshot()`` calls.
-    """
-    raise NotImplementedError
-    yield
+
+def record_code_as_data(path: str) -> None:
+    if _STATE:
+        _STATE.code_as_data.add(path.removeprefix(_STATE.root))
 
 
-def snapshot() -> Optional[StageRecord]:
-    """The current or sealed ``StageRecord`` of this process, or None if ``arm()`` never ran."""
-    raise NotImplementedError
-
-
-def bind_process(role: ProcessRole, rank: int = 0) -> None:
-    """Bind this process's ``ProcessRole`` and ``rank`` on the armed recorder."""
-    raise NotImplementedError
-
-
-def generation() -> int:
-    """Current live-update worker generation recorded for this process."""
-    raise NotImplementedError
-
-
-def finish_warmup() -> bool:
-    """Mark startup + warmup complete on this process and flush its record."""
-    raise NotImplementedError
+def snapshot() -> StageRecord | None:
+    return _STATE.snapshot() if _STATE else None
 
 
 def serving_snapshot() -> StageRecord:
-    """Return the serving ``StageRecord`` for this process; raise if not armed."""
-    raise NotImplementedError
+    state = _current()
+    if not state.sealed:
+        finish_warmup()
+    return state.snapshot()
 
 
 def load_records(paths: Sequence[str]) -> list[StageRecord]:
-    """Records from files, or from every ``record-*.json`` in a directory."""
-    raise NotImplementedError
+    files = set()
+    for path in map(Path, paths):
+        files.update(path.glob("record-*.json") if path.is_dir() else [path])
+    return [msgspec.json.decode(p.read_bytes(), type=StageRecord) for p in sorted(files)]

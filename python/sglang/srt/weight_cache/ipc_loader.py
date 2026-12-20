@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _initialize_model,
@@ -134,6 +135,7 @@ class WeightCacheModelLoader(BaseModelLoader):
         self.preloaded_weights_bytes = 0
         self._transport_backend = get_client_transport_backend(TORCH_IPC_BACKEND)
 
+    @record_stage(Stage.WEIGHTS)
     def load_model(
         self,
         *,

@@ -54,6 +54,7 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.live_update.recorder import Stage, record_stage
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     SpawnRanks,
@@ -293,6 +294,7 @@ class WeightCacheDaemon:
             f"world_size={self.tp_size * self.pp_size})"
         )
 
+    @record_stage(Stage.WEIGHTS)
     def load(self):
         """Full loading pipeline: disk → TP shard → quantize → export IPC handles."""
         # Zero-copy IPC weight sharing requires a platform whose tensors can be

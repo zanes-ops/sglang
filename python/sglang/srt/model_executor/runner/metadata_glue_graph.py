@@ -42,6 +42,7 @@ from typing import Any, Dict, List
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.live_update.recorder import Stage, record_stage
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,10 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
+        self._capture(attn_backend, fb_view, st)
+
+    @record_stage(Stage.GRAPHS)
+    def _capture(self, attn_backend, fb_view, st):
         if self._capture_stream is None:
             self._capture_stream = torch.cuda.Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()

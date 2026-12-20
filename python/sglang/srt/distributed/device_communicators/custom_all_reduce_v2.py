@@ -530,6 +530,10 @@ class CustomAllReduceV2:
         )
         self._pending_graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
         self._num_registered_rows = 0
+        self._graph_slot: int = 0
+        self._row_base: int = 0
+        self._row_limit: int = _MAX_GRAPH_INPUTS
+        self._stashed_graph_slot: tuple | None = None
         self._in_capture = False  # inside capture()
         if self._rmsnorm_partials is not None and _fused_rmsnorm_requested():
             # a build error stops every rank here, not one rank mid-collective
@@ -839,14 +843,91 @@ class CustomAllReduceV2:
         return custom_all_reduce_rmsnorm(self.obj, input, residual, weight, eps, algo)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
-        index = self._num_registered_rows + len(self._pending_graph_inputs)
-        assert index < _MAX_GRAPH_INPUTS, "Graph input table overflow"
+        index = (
+            self._row_base + self._num_registered_rows + len(self._pending_graph_inputs)
+        )
+        assert index < self._row_limit, "Graph input table overflow"
         self._pending_graph_inputs.append((input.data_ptr(), nbytes))
         return self._peer_ptr_table[index]
 
     # ------------------------------------------------------------------
-    # CUDA-graph input registration
+    # CUDA-graph input registration & live-update two-slot lifecycle
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _close_slot_managers(
+        ipc_mgr: IPCManager | None,
+        vmm_mgr: VmmGraphInputManager | None,
+    ) -> None:
+        if ipc_mgr is not None:
+            ipc_mgr.destroy()
+        if vmm_mgr is not None:
+            vmm_mgr.close()
+
+    def can_stash_graph_inputs(self) -> bool:
+        if self.disabled or not self._supports_graph_inputs:
+            return True
+        return (
+            not self._in_capture
+            and not self._pending_graph_inputs
+            and self._num_registered_rows <= _MAX_GRAPH_INPUTS // 2
+        )
+
+    def _new_graph_inputs(self, slot: int, split: bool) -> None:
+        self._graph_slot = slot
+        self._row_base = slot * (_MAX_GRAPH_INPUTS // 2)
+        self._row_limit = self._row_base + (
+            _MAX_GRAPH_INPUTS // 2 if split else _MAX_GRAPH_INPUTS
+        )
+        self._num_registered_rows = 0
+        self._pending_graph_inputs.clear()
+        self._ipc_manager = IPCManager()
+        self._vmm_graph_input_manager = VmmGraphInputManager(
+            obj=self, group=self.group, rank=self.rank, world_size=self.world_size
+        )
+
+    def reset_graph_inputs(self) -> None:
+        if self.disabled or not self._supports_graph_inputs:
+            return
+        self._close_slot_managers(self._ipc_manager, self._vmm_graph_input_manager)
+        split = self._stashed_graph_slot is not None
+        self._new_graph_inputs(self._graph_slot if split else 0, split)
+
+    def evict_stashed_graph_inputs(self) -> None:
+        if self._stashed_graph_slot:
+            self._close_slot_managers(*self._stashed_graph_slot[-2:])
+            self._stashed_graph_slot = None
+
+    def stash_graph_inputs(self) -> None:
+        if self.disabled or not self._supports_graph_inputs:
+            return
+        if not self.can_stash_graph_inputs():
+            raise RuntimeError("Active graph input rows are not ready for a half-table")
+        self.evict_stashed_graph_inputs()
+        self._stashed_graph_slot = (
+            self._graph_slot,
+            self._num_registered_rows,
+            self._ipc_manager,
+            self._vmm_graph_input_manager,
+        )
+        self._new_graph_inputs(1 - self._graph_slot, True)
+
+    def restore_stashed_graph_inputs(self) -> None:
+        if self.disabled or not self._supports_graph_inputs:
+            return
+        if self._stashed_graph_slot is None:
+            raise RuntimeError("Missing all-reduce graph input slot")
+        self._close_slot_managers(self._ipc_manager, self._vmm_graph_input_manager)
+        (
+            self._graph_slot,
+            self._num_registered_rows,
+            self._ipc_manager,
+            self._vmm_graph_input_manager,
+        ) = self._stashed_graph_slot
+        self._stashed_graph_slot = None
+        self._row_base = self._graph_slot * (_MAX_GRAPH_INPUTS // 2)
+        self._row_limit = self._row_base + _MAX_GRAPH_INPUTS // 2
+        self._pending_graph_inputs.clear()
 
     @contextmanager
     def capture(self):
@@ -858,6 +939,9 @@ class CustomAllReduceV2:
         self._in_capture = True
         try:
             yield
+        except Exception:
+            self._pending_graph_inputs.clear()
+            raise
         finally:
             self._in_capture = False
         assert not torch.cuda.is_current_stream_capturing(), (
@@ -909,9 +993,9 @@ class CustomAllReduceV2:
         assert len(peer_ptrs) == len(self._pending_graph_inputs)
         count = len(peer_ptrs)
         rows = torch.tensor(peer_ptrs, dtype=torch.uint64, device=self.device)
-        self._peer_ptr_table[
-            self._num_registered_rows : self._num_registered_rows + count
-        ].copy_(rows)
+        start = self._row_base + self._num_registered_rows
+        assert start + count <= self._row_limit, "Graph input table overflow"
+        self._peer_ptr_table[start : start + count].copy_(rows)
         # the rows must be visible before any (PDL-chained) graph replay
         torch.cuda.synchronize()
         self._num_registered_rows += count
@@ -939,6 +1023,8 @@ class CustomAllReduceV2:
         if not self.disabled and self._inbox is not None:
             self._inbox.close()
             self._inbox = None
+        if hasattr(self, "_stashed_graph_slot"):
+            self.evict_stashed_graph_inputs()
         if hasattr(self, "_vmm_graph_input_manager"):
             self._vmm_graph_input_manager.close()
 

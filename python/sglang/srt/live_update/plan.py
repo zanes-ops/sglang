@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
 
@@ -170,6 +171,17 @@ class ApplyDecision(msgspec.Struct, frozen=True):
     diagnostics: tuple[Diagnostic, ...]
 
 
+def _inconsistent(plan, restart):
+    return (
+        plan.reload_weights != (plan.level == Level.WEIGHT)
+        or plan.worker_restart != restart
+        or not restart
+        and plan.rebuild_graphs != (plan.level == Level.MODEL_FORWARD)
+        or plan.rebuild_backends
+        and not plan.rebuild_graphs
+    )
+
+
 def evaluate_apply_policy(plan: Plan, allow_fallback: bool = False) -> ApplyDecision:
     """An opt-in permits worker restarts only. Never execute invalid/stale source."""
     action = "reject"
@@ -181,14 +193,7 @@ def evaluate_apply_policy(plan: Plan, allow_fallback: bool = False) -> ApplyDeci
         action = "refresh"
     elif plan.full_restart or plan.level == Level.FULL_RESTART:
         action = "external_cold_start"
-    elif (
-        plan.reload_weights != (plan.level == Level.WEIGHT)
-        or plan.worker_restart != restart
-        or not restart
-        and plan.rebuild_graphs != (plan.level == Level.MODEL_FORWARD)
-        or plan.rebuild_backends
-        and not plan.rebuild_graphs
-    ):
+    elif _inconsistent(plan, restart):
         action = "reject"
     elif plan.live_eligible and not (categories or plan.refused or restart):
         action = "live"
@@ -219,40 +224,47 @@ class _Evidence:
         roster = set()
         daemons = {}
         for r in records:
-            if r.role == ProcessRole.HTTP:
-                self.http_files.update(r.loaded_files)
-                self.http_registered.update(k.partition("::")[0] for k in r.registered)
-
-            identity = (r.role, r.rank, r.pid, r.generation)
-            if any(e[:2] == identity[:2] for e in roster):
-                self.errors.append((r.role, r.rank, "duplicate process"))
-            roster.add(identity)
-            if r.monitoring_gap or r.coverage_gap or not r.coverage_complete or r.missing:
-                self.errors.append((r.role, r.rank, "coverage gap or missing stage"))
-            rank, daemon = r.is_rank, r.role == ProcessRole.WEIGHT_DAEMON
-            for key, stages in r.functions.items():
-                key = key.partition(".<locals>.")[0]
-                if rank:
-                    self.stages[key] = self.stages[key] | stages if key in self.stages else stages
-                else:
-                    self.consumers[r.role].add(key)
-                if daemon and Stage.WEIGHTS in stages:
-                    daemons[r.rank] = r
-            for key in r.registered:
-                self.consumers[r.role].add(key.split(".<locals>.")[0])
-            for key in r.code_as_data:
-                self.data[key.split("::")[0]].add(r.role)
+            self._record(r, roster, daemons)
         self.grants = frozen_entries(records, self.stages, paths)
         for spec in expected:
             if not any(actual[: len(spec)] == spec for actual in roster):
                 self.errors.append((*spec[:2], "missing or replaced process"))
+        self._verify_daemons(daemons)
+
+    def _record(self, r, roster, daemons):
+        if r.role == ProcessRole.HTTP:
+            self.http_files.update(r.loaded_files)
+            self.http_registered.update(k.partition("::")[0] for k in r.registered)
+
+        identity = (r.role, r.rank, r.pid, r.generation)
+        if any(e[:2] == identity[:2] for e in roster):
+            self.errors.append((r.role, r.rank, "duplicate process"))
+        roster.add(identity)
+        if r.monitoring_gap or r.coverage_gap or not r.coverage_complete or r.missing:
+            self.errors.append((r.role, r.rank, "coverage gap or missing stage"))
+        rank, daemon = r.is_rank, r.role == ProcessRole.WEIGHT_DAEMON
+        for key, stages in r.functions.items():
+            key = key.partition(".<locals>.")[0]
+            if rank:
+                self.stages[key] = self.stages[key] | stages if key in self.stages else stages
+            else:
+                self.consumers[r.role].add(key)
+            if daemon and Stage.WEIGHTS in stages:
+                daemons[r.rank] = r
+        for key in r.registered:
+            self.consumers[r.role].add(key.split(".<locals>.")[0])
+        for key in r.code_as_data:
+            self.data[key.split("::")[0]].add(r.role)
+
+    def _verify_daemons(self, daemons):
         for r in self.ranks:
             ipc = any(k.startswith("srt/weight_cache/") and k.endswith(".load_model") for k in r.functions)
             if ipc or r.weight_manifest_version:
                 daemon = daemons.get(r.rank)
                 if (
                     not daemon
-                    or daemon.generation != r.generation
+                    or daemon.generation > r.generation
+                    or (not r.weight_manifest_version and daemon.generation != r.generation)
                     or daemon.weight_manifest_version != r.weight_manifest_version
                 ):
                     self.errors.append((r.role, r.rank, "unverified weight daemon"))
@@ -314,6 +326,17 @@ class _Evidence:
         if reasons:
             ob.require(Level.WARM_RESTART)
         return ob, reasons
+
+
+def _import_ready(item, ranks):
+    module = item.module
+    if module.startswith("sglang."):
+        path = module[7:].replace(".", "/")
+        files = {path + ".py", path + "/__init__.py"}
+        return all(files.intersection(r.loaded_files) for r in ranks)
+    # Swap repeats the binding check in every interpreter before touching live code.
+    loaded = sys.modules.get(module)
+    return loaded is not None and (not item.imported_name or item.imported_name in vars(loaded))
 
 
 class _Planner:
@@ -397,9 +420,19 @@ class _Planner:
                     symbol,
                     Level.FULL_RESTART if code == "LU_POLICY_CHANGED" else Level.WARM_RESTART,
                 )
+        if self._restart_floor(owner, change, diff, deps, added_file):
+            return
+        if not diff:
+            return self.native(change, deps)
+        self._bindings(path, diff, owner, added_file)
+        self.consumers(deps.affected(path, diff.symbols))
+        self._functions(path, diff)
+
+    def _restart_floor(self, owner, change, diff, deps, added_file):
+        path = change.path
         if owner == Ownership.INDEPENDENT or path.startswith("srt/live_update/"):
             self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
-            return
+            return True
         if owner == Ownership.PARENT_OWNED:
             if (
                 path == "srt/environ.py"
@@ -408,7 +441,7 @@ class _Planner:
                 and deps.worker_env(change)
             ):
                 self.reject("LU_RESTART_REQUIRED", path)
-                return
+                return True
             self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
         if owner == Ownership.UNKNOWN:
             self.reject("LU_UNKNOWN_OWNER", path, level=Level.FULL_RESTART)
@@ -418,8 +451,10 @@ class _Planner:
             self.reject("LU_RESTART_REQUIRED", path)
         if producer(path, file_change=added_file):
             self.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
-        if not diff:
-            return self.native(change, deps)
+        return False
+
+    def _bindings(self, path, diff, owner, added_file):
+        e = self.e
         if path.startswith("srt/models/") and diff.added:
             self.reject("LU_NEW_HELPER", path)
         if (
@@ -429,14 +464,13 @@ class _Planner:
         ):
             self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
         for item in diff.imports:
-            module = item.module.removeprefix("sglang.").replace(".", "/")
-            if not all(
-                {module + ".py", module + "/__init__.py"}.intersection(r.loaded_files) for r in e.ranks
-            ):
+            if not _import_ready(item, e.ranks):
                 self.reject("LU_IMPORT_NOT_READY", path, item.bound_name)
         if (diff.structural or diff.imports) and path in e.http_registered:
             self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
-        self.consumers(deps.affected(path, diff.symbols))
+
+    def _functions(self, path, diff):
+        e = self.e
         helpers = {f.qualname for f in diff.added}
         families = dict(diff.kernel_functions)
         for name in diff.symbols:
@@ -462,6 +496,24 @@ class _Planner:
                         swappable=name in diff.changed and not reasons,
                     )
                 )
+
+    def valid_inputs(self, changes):
+        valid = {}
+        for change in changes:
+            try:
+                path = validate_rel_path(change.path)
+            except InvalidSourcePathError as exc:
+                self.reject("LU_INVALID_SOURCE", detail=str(exc))
+                continue
+            if path in valid or change.old is change.new is None:
+                self.reject("LU_INVALID_SOURCE", path)
+                if ownership(path) in (Ownership.PARENT_OWNED, Ownership.INDEPENDENT):
+                    self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
+                if producer(path):
+                    self.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
+            elif change.old != change.new:
+                valid[path] = change
+        return valid
 
     def finish(self):
         ob = self.ob
@@ -523,21 +575,7 @@ def plan(
             epoch = _epoch(records, digest, *flags, expected_processes)
             if base_digest not in (None, digest) or capability_epoch not in (None, epoch):
                 planner.reject("LU_STALE_CAPABILITY", detail="Digest or capability epoch changed")
-        valid = {}
-        for change in changes:
-            try:
-                path = validate_rel_path(change.path)
-            except InvalidSourcePathError as exc:
-                planner.reject("LU_INVALID_SOURCE", detail=str(exc))
-                continue
-            if path in valid or change.old is change.new is None:
-                planner.reject("LU_INVALID_SOURCE", path)
-                if ownership(path) in (Ownership.PARENT_OWNED, Ownership.INDEPENDENT):
-                    planner.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
-                if producer(path):
-                    planner.reject("LU_WEIGHT_DEPENDENCY", path, level=Level.WEIGHT)
-            elif change.old != change.new:
-                valid[path] = change
+        valid = planner.valid_inputs(changes)
         if source_tree:
             source_tree.verify_changes(valid, pinned=pinned)
         if valid:

@@ -14,7 +14,8 @@ _unsafe = re.compile(
     r"init_process_group|new_group|destroy_process_group|load_state_dict|load_weights|update_weights.*|__builtins__"
 ).fullmatch
 _mutates = re.compile(
-    r"add|append|extend|update|remove|pop|popitem|clear|insert|discard|setdefault|sort|reverse|"
+    r"add|append|extend|update|remove|pop|popitem|clear|insert|discard|setdefault|sort|reverse|rotate|"
+    r"__setitem__|__delitem__|__iadd__|__isub__|__imul__|__ior__|__iand__|"
     r"appendleft|extendleft|popleft|push|put|put_nowait|write|resize|set|reset|store|free|alloc|.*[^_]_|"
     r"(set|reset|update|clear|resize|write|free)_.*(max_|capacity|cache|pool|registry).*"
 ).fullmatch
@@ -31,124 +32,146 @@ def _nodes(fn, types):
     return [n for stmt in fn.body for n in ast.walk(stmt) if isinstance(n, types)]
 
 
-def _effects(fn, imported):
-    if not fn:
-        return []
-    # Only local names can own scratch buffers. An alias of a module
-    # container, class field, instance attribute or default keeps its owner.
-    local = {n.arg for n in ast.walk(fn.args) if isinstance(n, ast.arg)}
-    assignments = _nodes(fn, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
-    called = {n.func for n in _nodes(fn, ast.Call)}
-    indices = set()
-    resources = {a for a in local if re.search(r"(?:^|_)(?:pool|registry|cache)$", a)}
-    aliases = []
-    for n in assignments:
-        for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
-            names = {a.id for a in ast.walk(t) if isinstance(a, ast.Name) and isinstance(a.ctx, ast.Store)}
-            local.update(names)
-            aliases.append((names, n.value))
-            if (
-                isinstance(n.value, ast.Call)
-                and ast.unparse(n.value.func).endswith(".to")
-                and any(ast.unparse(a) in ("torch.long", "torch.int64") for a in n.value.args)
-            ):
-                indices.update(names)
-    args = fn.args
-    defaults = zip(reversed([*args.posonlyargs, *args.args]), reversed(args.defaults))
-    for a, d in (*defaults, *zip(args.kwonlyargs, args.kw_defaults)):
-        if d and not isinstance(d, ast.Constant):
-            local.discard(a.arg)
-    local.difference_update({"self", "cls"} | resources)
+_VIEWS = {
+    "view",
+    "reshape",
+    "detach",
+    "narrow",
+    "transpose",
+    "permute",
+    "flatten",
+    "squeeze",
+    "unsqueeze",
+    "select",
+    "expand",
+    "as_strided",
+    "contiguous",
+}
+_PAYLOADS = ("req.", "forward_batch.", "insert_params.", "logits_output.", "sampling_info.")
 
-    # Request payloads can carry borrowed tensors. Capacity and allocator
-    # state remain protected even when reachable through a request.
-    def request(n):
-        ref = ast.unparse(n)
-        payloads = ("req.", "forward_batch.", "insert_params.", "logits_output.", "sampling_info.")
+
+def _stores(node):
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+
+class _Effects:
+    """Track owners and callable aliases, without walking any live Python objects."""
+
+    def __init__(self, fn, imported, kernel):
+        self.fn = fn
+        self.calls = {n.func for n in _nodes(fn, ast.Call)}
+        self.unsafe = set(imported)
+        self.indices = set()
+        self.local = {n.arg for n in ast.walk(fn.args) if isinstance(n, ast.arg)}
+        # Device kernel operands and explicit request outputs are writable.
+        # A view of an arbitrary caller argument retains its external owner.
+        self.borrowed = set() if kernel else self.local - {"out", "output", "probs_sort"}
+        if fn.name == "get_top_logprobs_chunk":
+            # Per-response accumulators passed separately from the logits.
+            self.borrowed.difference_update({"top_logprobs_val", "top_logprobs_idx"})
+        aliases = list(self.assignments())
+        self.local.difference_update({"self", "cls"})
+        self.local -= {n for n in self.borrowed if re.search(r"(?:^|_)(?:pool|registry|cache)$", n)}
+        args = fn.args
+        defaults = zip(reversed([*args.posonlyargs, *args.args]), reversed(args.defaults))
+        for arg, default in (*defaults, *zip(args.kwonlyargs, args.kw_defaults)):
+            if default and not isinstance(default, ast.Constant):
+                self.local.discard(arg.arg)
+        self.propagate(aliases)
+
+    def assignments(self):
+        for stmt in _nodes(self.fn, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            for target in stmt.targets if isinstance(stmt, ast.Assign) else (stmt.target,):
+                names, value = _stores(target), stmt.value
+                self.local.update(names)
+                if (
+                    isinstance(value, ast.Call)
+                    and ast.unparse(value.func).endswith(".to")
+                    and any(ast.unparse(a) in ("torch.long", "torch.int64") for a in value.args)
+                ):
+                    self.indices.update(names)
+                yield names, value
+
+    def propagate(self, aliases):
+        called = {n.id for n in self.calls if isinstance(n, ast.Name)}
+        previous = None
+        while previous != (len(self.local), len(self.unsafe), len(self.borrowed)):
+            previous = len(self.local), len(self.unsafe), len(self.borrowed)
+            for names, value in aliases:
+                if self.external(value):
+                    self.local -= names
+                if isinstance(value, ast.Name) and value.id in self.borrowed:
+                    self.borrowed.update(names)
+                if self.effect(value) or (names & called and _unsafe(getattr(value, "attr", ""))):
+                    self.unsafe.update(names)
+
+    def owned_field(self, value):
+        ref = ast.unparse(value)
+        if ref.startswith("self."):
+            return self.fn.name == "prepare_mlp_sync_batch" and value.attr in {
+                "use_pin_memory",
+                "out_cache_loc",
+            }
         return (
-            ref.partition(".")[0] in local
-            and ref.startswith(payloads)
+            ref.partition(".")[0] in self.local
+            and ref.startswith(_PAYLOADS)
             and not re.search(r"pool|registry|capacity|max_|(?<!out_)cache(?!_loc)", ref)
         )
 
-    def external(value):
-        if isinstance(value, ast.Name):
-            return value.id not in local
-        if isinstance(value, ast.Subscript):
-            # Tensor advanced indexing materializes a fresh result.
-            if isinstance(value.slice, ast.Tuple) and any(
-                isinstance(i, ast.Name) and i.id in indices for i in value.slice.elts
-            ):
-                return False
-            return external(value.value)
-        if isinstance(value, ast.Attribute):
-            if isinstance(value.value, ast.Name) and value.value.id == "self":
-                return not (
-                    fn.name == "prepare_mlp_sync_batch" and value.attr in {"use_pin_memory", "out_cache_loc"}
+    def external(self, value):
+        match value:
+            case ast.Name(id=name):
+                return name not in self.local
+            case ast.Subscript(value=base, slice=index):
+                if isinstance(index, ast.Tuple) and any(
+                    getattr(i, "id", None) in self.indices for i in index.elts
+                ):
+                    return False  # advanced tensor indexing materializes fresh storage
+                return self.external(base)
+            case ast.Attribute(value=base, attr="T" | "data"):
+                return self.mutation(base)
+            case ast.Attribute():
+                return not self.owned_field(value)
+            case ast.Call(func=ast.Attribute(value=base, attr=op)) if op in _VIEWS:
+                return self.mutation(base)
+            case ast.Call(func=fn):
+                return bool(
+                    re.search(r"(?:getattr|\.get|\.setdefault|cache|pool|registry)$", ast.unparse(fn))
                 )
-            return not request(value)
-        if (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Attribute)
-            and value.func.attr in ("view", "reshape", "detach", "narrow", "transpose")
-        ):
-            return external(value.func.value)
-        if isinstance(value, (ast.IfExp, ast.BoolOp, ast.Tuple)):
-            return any(external(c) for c in ast.iter_child_nodes(value))
-        return isinstance(value, ast.Call) and re.search(
-            r"(?:getattr|\.get|\.setdefault|cache|pool|registry)$",
-            ast.unparse(value.func),
-        )
-
-    previous = None
-    while previous != len(local):
-        previous = len(local)
-        for names, value in aliases:
-            if external(value):
-                local.difference_update(names)
-
-    unsafe = set(imported)
-
-    def effect(n):
-        if isinstance(n, ast.Name) and n.id in unsafe:
-            return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Call):
-            return ast.unparse(n.func.func).endswith("getattr")
-        if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load):
-            return external(n)
-        if isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load):
-            return external(n.value) or isinstance(n.value, ast.Call)
-        if isinstance(n, ast.AugAssign):
-            return external(n.target)
-        if isinstance(n, ast.keyword) and n.arg == "out":
-            return external(n.value)
-        if isinstance(n, (ast.Name, ast.Attribute)):
-            name = n.id if isinstance(n, ast.Name) else n.attr
-            if _unsafe(name) and (
-                isinstance(n, ast.Attribute)
-                and (n in called or name == "__dict__")
-                or isinstance(n, ast.Name)
-                and name not in local
-            ):
-                return True
-            if isinstance(n, ast.Attribute) and _mutates(name):
-                if isinstance(n.value, ast.Name) and n.value.id in _ARRAY_MODULES:
-                    return False
-                return external(n.value)
+            case ast.IfExp() | ast.BoolOp() | ast.Tuple():
+                return any(self.external(c) for c in ast.iter_child_nodes(value))
         return False
 
-    while True:
-        before = len(unsafe)
-        for names, value in aliases:
-            if effect(value) or (
-                isinstance(value, ast.Attribute)
-                and _unsafe(value.attr)
-                and any(isinstance(f, ast.Name) and f.id in names for f in called)
-            ):
-                unsafe.update(names)
-        if len(unsafe) == before:
-            break
+    def mutation(self, node):
+        return self.external(node) or isinstance(node, ast.Name) and node.id in self.borrowed
 
+    def effect(self, n):
+        match n:
+            case ast.Name(id=name):
+                return name in self.unsafe or name not in self.local and _unsafe(name)
+            case ast.Attribute(ctx=ast.Store() | ast.Del()):
+                return self.external(n)
+            case ast.Attribute(value=base, attr=name):
+                if _unsafe(name) and (n in self.calls or name == "__dict__"):
+                    return True
+                return (
+                    _mutates(name) and getattr(base, "id", None) not in _ARRAY_MODULES and self.mutation(base)
+                )
+            case ast.Call(func=ast.Call(func=fn)):
+                return ast.unparse(fn).endswith("getattr")
+            case ast.Subscript(value=base, ctx=ast.Store() | ast.Del()):
+                return self.mutation(base) or isinstance(base, ast.Call)
+            case ast.AugAssign(target=target):
+                return self.external(target)
+            case ast.keyword(arg="out", value=value):
+                return self.mutation(value)
+        return False
+
+
+def _effects(fn, imported, kernel=False):
+    if not fn:
+        return []
+    effect = _Effects(fn, imported, kernel).effect
     # Compare individual writes with their controlling branches and upstream
     # inputs. An unrelated sibling in the same block need not remain identical.
     protected, needed = [], set()
@@ -196,6 +219,6 @@ def check_body(old, new, kernel=False, *, imported=(), contextmanager=False):
     if (
         new.name in CONSTRUCTORS
         or any(_nodes(fn, (ast.Global, ast.Nonlocal)) for fn in (old, new))
-        or _effects(old, imported) != _effects(new, imported)
+        or _effects(old, imported, kernel) != _effects(new, imported, kernel)
     ):
         yield "LU_PERSISTENT_EFFECT"

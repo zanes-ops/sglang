@@ -33,6 +33,13 @@ IPC_LOADER = "srt/weight_cache/ipc_loader.py"
 WEIGHT_DAEMON = "srt/weight_cache/daemon.py"
 
 
+def _launch_setting(name):
+    # A sitecustomize loader can arm this file before package import.
+    if registry := sys.modules.get("sglang.srt.environ"):
+        return getattr(registry.envs, name).get()
+    return os.environ.get(name)
+
+
 class ProcessRole(str, enum.Enum):
     """Role of a recorded process in an engine instance."""
 
@@ -240,6 +247,29 @@ _SUBMIT = (
     asyncio.BaseEventLoop.call_soon_threadsafe.__code__,
     asyncio.run_coroutine_threadsafe.__code__,
 )
+# Audited long-lived service infrastructure threads that intentionally outlive startup.
+_LONG_LIVED_SERVICE_THREADS = frozenset(
+    {
+        "srt/utils/watchdog.py::WatchdogRaw.__init__",
+        "srt/utils/watchdog.py::SubprocessWatchdog.start",
+        "srt/managers/async_d2h_copy_worker.py::AsyncD2HCopyWorker.__init__",
+        "srt/weight_cache/ipc_loader.py::WeightCacheModelLoader._start_daemon_liveness_watchdog",
+        "srt/managers/cache_controller.py::HiCacheController.__init__",
+        "srt/managers/cache_controller.py::HiCacheController._start_storage_worker",
+        "srt/observability/cpu_monitor.py::start_cpu_monitor_thread",
+        "srt/observability/forward_pass_metrics.py::ForwardPassMetrics.__init__",
+        "srt/utils/rank_consensus_checker.py::init_rank_consensus_checker",
+        "srt/distributed/device_communicators/gated_transfer.py::_ensure_watchdog",
+    }
+)
+_EXTERNAL_DAEMON_PREFIXES = (
+    "tqdm.",
+    "torch._inductor.",
+    "triton.",
+    "flashinfer.",
+    "zmq.",
+    "multiprocessing.queues",
+)
 
 
 class _Scope:
@@ -258,7 +288,13 @@ class _Scope:
                     return True
             elif not work.done():
                 return True
-        return False
+        # uvloop schedules even direct asyncio.Task instances in C. Check
+        # inherited scope identity so unrelated requests cannot poison a vote.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return any(self in task.get_context().get(_SCOPES, ()) for task in asyncio.all_tasks(loop))
 
 
 class _RecorderState:
@@ -268,7 +304,8 @@ class _RecorderState:
         self.lock = threading.RLock()
         self.armed = True
         self.sealed = self.gap = self.startup = False
-        self.generation = int(os.environ.get("SGLANG_LIVE_UPDATE_GEN") or 0)
+        self.generation = int(_launch_setting("SGLANG_LIVE_UPDATE_GEN") or 0)
+        self.weight_manifest_version = _launch_setting("SGLANG_LIVE_UPDATE_WEIGHT_GEN") or ""
         self.rank = self.epoch = 0
         self.role = self.tool_id = None
         self.active = set()
@@ -315,14 +352,30 @@ class _RecorderState:
             return {Stage.SERVE}
         return {Stage.BOOT}
 
+    def infrastructure(self, thread, caller):
+        if getattr(thread, "_target", None) is sys.modules["concurrent.futures.thread"]._worker:
+            return True
+        if not thread.daemon:
+            return False
+        key = self.key(caller.f_code) or ""
+        modules = (
+            caller.f_globals.get("__name__"),
+            type(thread).__module__,
+            getattr(getattr(thread, "_target", None), "__module__", None),
+        )
+        return (
+            key in _LONG_LIVED_SERVICE_THREADS
+            or key.startswith("srt/utils/cuda_vmm_utils.py::")
+            or any((m or "").startswith(_EXTERNAL_DAEMON_PREFIXES) for m in modules)
+        )
+
     def submitted(self, code, offset, result):
         with self.lock:
             if not self.active or not (scopes := self.scopes()):
                 return
             if code in (threading.Thread.start.__code__, BaseProcess.start.__code__):
                 result = sys._getframe(1).f_locals["self"]
-                # Thread pool workers may outlive their submitted futures.
-                if getattr(result, "_target", None) is sys.modules["concurrent.futures.thread"]._worker:
+                if isinstance(result, threading.Thread) and self.infrastructure(result, sys._getframe(2)):
                     return
             elif isinstance(result, asyncio.Handle):
                 # Direct Task(coro) also schedules a step via call_soon. The
@@ -342,12 +395,22 @@ class _RecorderState:
     def on_call(self, code, offset, target, arg):
         # The low-level API returns only an id, so there is no join proof.
         # Thread.start itself is accounted for by submitted().
-        if target is _thread.start_new_thread and code is not threading.Thread.start.__code__:
+        raw = target is _thread.start_new_thread and code is not threading.Thread.start.__code__
+        # A native loop's direct callback submission has no PY_RETURN handle.
+        if raw or type(arg) is self.uvloop and target in self.callbacks:
             with self.lock:
                 if self.active and self.scopes():
                     self.gap = True
 
     def watch_raw_threads(self, enabled):
+        self.uvloop = getattr(sys.modules.get("uvloop"), "Loop", None)
+        if self.uvloop:
+            self.callbacks = (
+                self.uvloop.call_soon,
+                self.uvloop.call_soon_threadsafe,
+                self.uvloop.call_at,
+                self.uvloop.call_later,
+            )
         mon = sys.monitoring
         events = mon.get_events(self.tool_id)
         mon.set_events(
@@ -391,6 +454,12 @@ class _RecorderState:
         if name in ("APIRouter.add_api_route", "signature", "getsource"):
             args = sys._getframe(1).f_locals
             fn = args.get({"getsource": "object", "signature": "obj"}.get(name, "endpoint"))
+            # Triton reads signatures while constructing the very wrapper
+            # owned by the adapter. Other reflection is still a hard veto.
+            parent = sys._getframe(1).f_back
+            caller = parent.f_globals.get("__name__", "") if parent else ""
+            if name == "signature" and caller.startswith("triton."):
+                return
             if inspect.isfunction(fn) or inspect.ismethod(fn):
                 ref = self.key(fn.__code__)
                 if ref:
@@ -486,6 +555,7 @@ class _RecorderState:
                 registered=tuple(sorted(self.registered)),
                 code_as_data=tuple(sorted(self.code_as_data)),
                 loaded_kernels=tuple(sorted(self.kernels)),
+                weight_manifest_version=self.weight_manifest_version,
                 live_entries=self.entries.copy(),
             )
 
@@ -510,9 +580,13 @@ def arm(out_dir: str) -> None:
     module = sys.modules.setdefault("sglang.srt.live_update.recorder", sys.modules[__name__])
     if module is not sys.modules[__name__]:
         raise RuntimeError("A different recorder is already imported")
-    root = os.environ.get("SGLANG_LIVE_UPDATE_PKG_ROOT") or Path(__file__).resolve().parents[2]
+    root = _launch_setting("SGLANG_LIVE_UPDATE_PKG_ROOT") or Path(__file__).resolve().parents[2]
     state = _RecorderState(out_dir, root)
-    state.gap = any("sglang." + p[:-3].replace("/", ".") in sys.modules for p, _ in STAGE_MARKERS)
+    state.gap = any(
+        isinstance(getattr(m := sys.modules.get("sglang." + p[:-3].replace("/", ".")), "__file__", None), str)
+        and os.path.abspath(m.__file__).startswith(state.root)
+        for p, _ in STAGE_MARKERS
+    )
     _STATE = state
     state.startup = True
     state.monitor(True)
@@ -596,6 +670,29 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
 def record_code_as_data(path: str) -> None:
     if _STATE:
         _STATE.code_as_data.add(path.removeprefix(_STATE.root))
+
+
+def record_weight_peer(pid):
+    if _STATE and (version := _launch_setting("SGLANG_LIVE_UPDATE_WEIGHT_GEN")):
+        if not pid:
+            _STATE.gap = True
+        _STATE.weight_manifest_version = f"{version}:{pid}"
+
+
+def get_out_dir() -> str | None:
+    return _STATE.out_dir if _STATE else None
+
+
+def replace_cuda_jit_spec(sid: str, token: str) -> None:
+    state = _STATE
+    if state is not None:
+        prefix = f"cuda_jit:v1:{sid}:"
+        with state.lock:
+            state.kernels = {k for k in state.kernels if not k.startswith(prefix)}
+            state.kernels.add("cuda_jit:inventory:complete")
+            state.kernels.add(token)
+            if state.sealed:
+                state.flush()
 
 
 def snapshot() -> StageRecord | None:

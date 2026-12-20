@@ -788,7 +788,14 @@ def run_weight_cache_daemon(
         dist_init_method=dist_init_method,
     )
 
+    if resolving_view(server_args).enable_live_update:
+        from sglang.srt.live_update import recorder
+
+        recorder.bind_process(recorder.ProcessRole.WEIGHT_DAEMON, tp_rank)
+        recorder.record_weight_peer(os.getpid())
     daemon.load()
+    if resolving_view(server_args).enable_live_update:
+        recorder.finish_warmup()
     timeout = resolving_view(server_args).weight_cache_timeout
     _await_cluster_ready_to_serve(timeout=timeout)
     if dist.get_world_size() > 1:

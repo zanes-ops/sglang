@@ -10,15 +10,14 @@ from functools import lru_cache
 from sglang.srt.live_update.contracts import WORKER_REGIONS, Ownership, ownership
 from sglang.srt.live_update.source_tree import (
     NATIVE,
-    WEIGHT_BOUNDARY_PREFIXES,
+    WEIGHT_PRODUCER_PREFIXES,
     _absolute,
     _imports,
     _module,
     import_bindings,
-    native_paths,
+    native_keys,
 )
 
-_BOUNDARY = tuple(p for p in WEIGHT_BOUNDARY_PREFIXES if p != "srt/models/")
 _WEIGHT = re.compile(
     r"load_weights|weight_loader|post_load_weights|_after_loading|load_model|process_weights|create_weights|"
     r"prepare_weights|pack_weight|params_mapping|shard_offset|_compute_inv_freq|expert_id|"
@@ -47,7 +46,9 @@ def producer(path, name="", file_change=False):
     if file_change and model and "/kernels/" not in path:
         return True
     return (
-        path.startswith(_BOUNDARY) or path.endswith("_weight_loader.py") or path == "srt/models/registry.py"
+        path.startswith(WEIGHT_PRODUCER_PREFIXES)
+        or path.endswith("_weight_loader.py")
+        or path == "srt/models/registry.py"
     )
 
 
@@ -75,6 +76,13 @@ def _ref(n, prefix):
         base = n.value.func if isinstance(n.value, ast.Call) else n.value
         if r := _ref(base, prefix):
             return r + "." + n.attr
+    if (
+        isinstance(n, ast.JoinedStr)
+        and n.values
+        and isinstance(n.values[-1], ast.Constant)
+        and n.values[-1].value.endswith(NATIVE)
+    ):
+        return ast.unparse(n)[2:-1]
     if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith(NATIVE):
         return n.value
 
@@ -94,8 +102,21 @@ class _Facts:
             return
         self.visit(root.body)
 
+    def _branch(self, n, prefix):
+        if isinstance(n, ast.If):
+            if _ref(n.test, "") not in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+                self.link([n.test], INIT, prefix)
+                self.visit(n.body, prefix)
+            self.visit(n.orelse, prefix)
+        else:
+            for block in [n.body, n.orelse, n.finalbody, *(h.body for h in n.handlers)]:
+                self.visit(block, prefix)
+
     def visit(self, body, prefix=""):
         for n in body:
+            if isinstance(n, (ast.If, ast.Try)):
+                self._branch(n, prefix)
+                continue
             if isinstance(n, ast.ClassDef):
                 self.classes.add(n.name)
                 if any(_ref(b, "") in ("NamedTuple", "typing.NamedTuple") for b in n.bases):
@@ -125,6 +146,35 @@ class _Facts:
                             self.bindings.add((prefix + target.id, value))
             self.link(exprs, INIT, prefix)
 
+    def _assignment(self, n, owner, prefix, saved):
+        # A saved callable only runs when the alias is called.
+        if isinstance(n.value, (ast.Name, ast.Attribute)):
+            saved.add(n.value)
+        if owner == INIT or n.value in saved:
+            refs = {_ref(arg, prefix) for arg in _runtime(n.value)}
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                if owner != INIT and not isinstance(t, ast.Attribute):
+                    continue
+                if target := _ref(t, prefix):
+                    for src in refs - {None}:
+                        self.edges[src].add(prefix + target if owner == INIT else target)
+
+    def _call(self, n, callee, owner, saved):
+        leaf = callee.rsplit(".", 1)[-1]
+        if leaf[:1].isupper() and (owner == INIT or _WEIGHT.search(owner)):
+            self.edges[callee + ".__init__"].add(owner)
+        if callee in {"torch.compiler.disable", "functools.partial", "partial"}:
+            saved.update(n.args[:1])
+        if callee in self.tuples:  # Constructing a dispatch record saves callbacks.
+            for arg in [*n.args, *(kw.value for kw in n.keywords)]:
+                values = (arg.body, arg.orelse) if isinstance(arg, ast.IfExp) else (arg,)
+                saved.update(v for v in values if isinstance(v, (ast.Name, ast.Attribute)))
+        if callee in {"isinstance", "issubclass"}:
+            for arg in n.args[1:]:
+                saved.update(ast.walk(arg))
+        if leaf in {"Parameter", "register_parameter"}:
+            self.bindings.add(("create_weights", ast.dump(n)))
+
     def link(self, exprs, owner, prefix):
         saved = set()
         for expr in exprs:
@@ -132,32 +182,9 @@ class _Facts:
                 if isinstance(n, (ast.ImportFrom, ast.Import)):
                     self.imports.extend(import_bindings(n))
                 if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value:
-                    # A saved callable only runs when the alias is called.
-                    if isinstance(n.value, (ast.Name, ast.Attribute)):
-                        saved.add(n.value)
-                    if owner == INIT or n.value in saved:
-                        refs = {_ref(arg, prefix) for arg in _runtime(n.value)}
-                        for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
-                            if owner != INIT and not isinstance(t, ast.Attribute):
-                                continue
-                            if target := _ref(t, prefix):
-                                for src in refs - {None}:
-                                    self.edges[src].add(prefix + target if owner == INIT else target)
+                    self._assignment(n, owner, prefix, saved)
                 if isinstance(n, ast.Call) and (callee := _ref(n.func, prefix)):
-                    leaf = callee.rsplit(".", 1)[-1]
-                    if leaf[:1].isupper() and (owner == INIT or _WEIGHT.search(owner)):
-                        self.edges[callee + ".__init__"].add(owner)
-                    if callee in {"torch.compiler.disable", "functools.partial", "partial"}:
-                        saved.update(n.args[:1])
-                    if callee in self.tuples:  # Constructing a dispatch record saves callbacks.
-                        for arg in [*n.args, *(kw.value for kw in n.keywords)]:
-                            values = (arg.body, arg.orelse) if isinstance(arg, ast.IfExp) else (arg,)
-                            saved.update(v for v in values if isinstance(v, (ast.Name, ast.Attribute)))
-                    if callee in {"isinstance", "issubclass"}:
-                        for arg in n.args[1:]:
-                            saved.update(ast.walk(arg))
-                    if leaf in {"Parameter", "register_parameter"}:
-                        self.bindings.add(("create_weights", ast.dump(n)))
+                    self._call(n, callee, owner, saved)
                 if owner != INIT and isinstance(n, ast.Name) and n.id in _REGISTRY:
                     self.edges[owner].add(n.id)
                 if n in saved or isinstance(getattr(n, "ctx", None), (ast.Store, ast.Del)):
@@ -176,8 +203,7 @@ class _Facts:
                 for name in seeds:
                     if name == attr or name.startswith(attr + "."):
                         target = local + name[len(attr) :]
-                        if name == attr or target in self.edges:
-                            yield target
+                        yield target
             elif (src + "." + attr if attr else src) == module:
                 base = module if not attr and local == module.split(".")[0] else local
                 for name in seeds:
@@ -200,11 +226,15 @@ class Dependencies:
     def for_patch(cls, tree, changes):
         if not tree:
             return cls(None, changes, {})
+        owner = tree._origin or tree
         index = tree.base_importers()
-        prev = tree._last_patch
+        prev = owner._last_patch
         if prev and prev.index is index and prev.changes == changes:
-            return prev
-        tree._last_patch = patch = cls(tree, changes, index)
+            reused = cls(tree, changes, index)
+            reused.results = prev.results
+            reused.parsed = prev.parsed
+            return reused
+        owner._last_patch = patch = cls(tree, changes, index)
         return patch
 
     def __init__(self, tree, changes, index):
@@ -249,27 +279,34 @@ class Dependencies:
             )
         return self.results[path]
 
+    def _exports(self, p, seeds, seen, primary):
+        work = list(seeds - seen[p])
+        if not work:
+            return set()
+        facts = self.facts(p)
+        exports = set()
+        while work:
+            name = work.pop()
+            if name in seen[p]:
+                continue
+            seen[p].add(name)
+            for f in facts:
+                work.extend(f.edges.get(name, ()))
+                head = name.partition(".")[0]
+                method = "." in name and (
+                    (name in primary and head in f.classes) or any(k == head for k, _, _ in f.imports)
+                )
+                if name != INIT and ("." not in name or method):
+                    exports.add(name)
+        return exports
+
     def consumers(self, path, names):
         """Follow calls and re-exports. A changed method does not taint its class."""
         seen = defaultdict(set)
         todo = [(path, names)] if path else list(names.items())
         while todo:
             p, seeds = todo.pop()
-            work = list(seeds - seen[p])
-            if not work:
-                continue
-            facts = self.facts(p)
-            exports = set()
-            while work:
-                name = work.pop()
-                if name in seen[p]:
-                    continue
-                seen[p].add(name)
-                for f in facts:
-                    work.extend(f.edges.get(name, ()))
-                    method = p == path and name in names and name.partition(".")[0] in f.classes
-                    if name != INIT and ("." not in name or method):
-                        exports.add(name)
+            exports = self._exports(p, seeds, seen, names if path == p else ())
             if not exports:
                 continue
             module = _module(p)
@@ -285,7 +322,21 @@ class Dependencies:
         for p, reached in seen.items():
             for f in self.facts(p):
                 reached.difference_update(f.classes)
+                # A re-export of C carries the qualified name C.f onward,
+                # but it is not itself a use of that method.
+                imported = {local for local, _, _ in f.imports}
+                reached.difference_update(
+                    {n for n in reached if "." in n and n.partition(".")[0] in imported and n not in f.edges}
+                )
         return seen
+
+    def _native_refs(self, path, keys):
+        return {
+            n
+            for f in self.facts(path)
+            for n in f.edges
+            if n.endswith(NATIVE) and not keys.isdisjoint(native_keys(path, n))
+        }
 
     def native_consumers(self, path):
         todo, seen, wrappers = [path], set(), defaultdict(set)
@@ -295,21 +346,26 @@ class Dependencies:
                 continue
             seen.add(header)
             yield header, {""}
-            for p in self.importers(header):
-                if p.endswith(NATIVE) and not p.startswith("kernels/aot/"):
+            folder, _, basename = header.rpartition("/")
+            keys = {header, "file:" + basename, "dir:" + folder}
+            for p in set().union(*(self.importers(k) for k in keys)):
+                if p.startswith("kernels/aot/"):
+                    continue
+                if p.endswith(NATIVE):
                     todo.append(p)
-                elif p.endswith(".py") and not p.startswith("kernels/aot/"):
-                    refs = {
-                        n
-                        for f in self.facts(p)
-                        for n in f.edges
-                        if n.endswith(NATIVE) and header in native_paths(p, n)
-                    }
-                    if producer(p):
-                        yield p, {""}
-                    wrappers[p].update(refs)
+                elif p.endswith(".py"):
+                    refs = self._native_refs(p, keys)
+                    if refs:
+                        if producer(p):
+                            yield p, {""}
+                        wrappers[p].update(refs)
+        wrapper_modules = {_module(w) for w in wrappers}
         for p, names in self.consumers(None, wrappers).items():
-            if p.startswith("srt/layers/quantization/"):
+            if p.startswith("srt/layers/quantization/") and any(
+                local in names and f.edges.get(local) and _absolute(p, mod) in wrapper_modules
+                for f in self.facts(p)
+                for local, mod, _ in f.imports
+            ):
                 names.add("")
             yield p, names
 

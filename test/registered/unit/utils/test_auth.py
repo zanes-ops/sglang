@@ -347,7 +347,7 @@ def build_auth_decisions_fixture() -> dict:
         f"Bearer {_ADMIN[:-1]}",
     ]
     requests = [("POST", "/generate", level) for level in AuthLevel]
-    # Probes and preflights skip the check at any level.
+    # An explicit ADMIN_FORCE protects even probe paths. Preflight stays public.
     requests += [
         ("GET", path, AuthLevel.ADMIN_FORCE)
         for path in ["/health", "/health_generate", "/metrics", "/metrics/x", "/ready"]

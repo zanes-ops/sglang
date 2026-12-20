@@ -158,7 +158,12 @@ def frozen_entries(records, observations=None, paths=None):
             and all(g == grant for g in active)
         ):
             result[key] = grant
-    for key, stages in (observations or {}).items():
+    result.update(_observed_entries(observations or {}, paths, declared))
+    return MappingProxyType(result)
+
+
+def _observed_entries(observations, paths, declared):
+    for key, stages in observations.items():
         path, _, name = key.partition("::")
         if (
             (paths is None or path in paths)
@@ -170,5 +175,4 @@ def frozen_entries(records, observations=None, paths=None):
             and ownership(path) == Ownership.WORKER_PRIVATE
             and not path.startswith("srt/mem_cache/")
         ):
-            result[key] = LiveEntry("rank", "observed", "tensor_compute")
-    return MappingProxyType(result)
+            yield key, LiveEntry("rank", "observed", "tensor_compute")

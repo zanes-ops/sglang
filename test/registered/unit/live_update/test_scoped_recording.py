@@ -408,5 +408,58 @@ def test_markers_and_trusted_legacy_contracts(tmp_path):
                 }
 
 
+@pytest.mark.parametrize(
+    "library",
+    [
+        "tqdm._monitor",
+        "torch._inductor.workers",
+        "triton.compiler",
+        "flashinfer.jit",
+        "zmq.asyncio",
+    ],
+)
+def test_daemon_exemption_is_scoped_to_infrastructure(armed, library):
+    done = threading.Event()
+
+    class Monitor(threading.Thread):
+        __module__ = library
+
+    worker = Monitor(target=done.wait, daemon=True)
+    try:
+        with capture_scope(Stage.WEIGHTS):
+            worker.start()
+        seal_rank()
+        assert recorder.snapshot().coverage_complete
+    finally:
+        done.set()
+        worker.join()
+
+
+def test_real_watchdog_caller_may_outlive_scheduler_init(armed, tmp_path):
+    done = threading.Event()
+    source = "class WatchdogRaw:\n    def __init__(self, thread): thread.start()"
+    exec(compile(source, str(tmp_path / "srt/utils/watchdog.py"), "exec"), armed)  # noqa: S102 - fixed fixture
+    worker = threading.Thread(target=done.wait, daemon=True)
+    try:
+        with capture_scope(Stage.SCHED_INIT):
+            armed["WatchdogRaw"](worker)
+        seal_rank()
+        assert recorder.snapshot().coverage_complete
+    finally:
+        done.set()
+        worker.join()
+
+
+def test_native_loop_callbacks_cannot_escape(armed):
+    uvloop = pytest.importorskip("uvloop")
+
+    async def capture():
+        with capture_scope(Stage.WEIGHTS):
+            asyncio.get_running_loop().call_soon(armed["step"], 1)
+
+    asyncio.run(capture(), loop_factory=uvloop.new_event_loop)
+    assert recorder.snapshot().coverage_gap
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

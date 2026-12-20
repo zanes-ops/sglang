@@ -193,13 +193,12 @@ fn decide(
     authorization: Option<&str>,
     keys: &ApiKeys,
 ) -> Decision {
-    // Probes and scrapes never carry a key.
-    if method == Method::OPTIONS
-        || path.starts_with("/health")
+    // Explicit admin requirements take precedence over probe prefixes.
+    let probe = path.starts_with("/health")
         || path.starts_with("/liveness")
         || path.starts_with("/ready")
-        || path.starts_with("/metrics")
-    {
+        || path.starts_with("/metrics");
+    if method == Method::OPTIONS || (level != AuthLevel::AdminForce && probe) {
         return Decision::Allowed;
     }
     let required = match level {

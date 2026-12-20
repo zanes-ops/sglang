@@ -13,6 +13,7 @@ import tempfile
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import resolve_name
 from pathlib import Path
 from types import MappingProxyType
@@ -45,6 +46,7 @@ WEIGHT_BOUNDARY_PREFIXES = (
     "srt/model_executor/model_runner_components/weight_",
     "kernels/ops/quantization/",
 )
+WEIGHT_PRODUCER_PREFIXES = tuple(p for p in WEIGHT_BOUNDARY_PREFIXES if p != "srt/models/")
 FORWARD_BOUNDARY_PREFIXES = ("srt/", "kernels/")
 
 
@@ -54,6 +56,10 @@ class InvalidSourcePathError(ValueError):
 
 class StaleTreeError(RuntimeError):
     """Source changed since the transaction began."""
+
+
+class SourceRollbackFailedError(RuntimeError):
+    """Partial publication followed by a failed restore."""
 
 
 def _ignored(name):
@@ -124,26 +130,42 @@ def import_bindings(node):
             yield a.asname or a.name.partition(".")[0], a.name, None
 
 
+# The index supplies candidates only. Resolve the actual use in the AST on demand.
+_IMPORT = re.compile(rb"\b(?:from[ \t]+([.\w]+)[ \t]+)?import\b[ \t]*(\([^)]*\)|[^\n#;]+)")
+_SOURCE = re.compile(rb"""['"]([^'"\n]*\.(?:cuh?|h|hpp|cpp|cc))['"]""")
+_ENV = re.compile(rb"""[.'"]([A-Z][A-Z0-9_]+)\b""")
+
+
+def native_keys(path, literal):
+    if "{" in literal:
+        directory = literal.partition("{")[0].rpartition("/")[0]
+        yield from ("dir:" + d for d in native_paths(path, directory))
+    elif "/" not in literal:
+        yield "file:" + literal
+    else:
+        yield from native_paths(path, literal)
+
+
 def _imports(path, data):
     if path.endswith(NATIVE) and not path.startswith("kernels/aot/"):
         for raw in re.findall(rb'(?m)^\s*#\s*include\s*[<"]([^>"]+)[>"]', data):
             yield from native_paths(path, os.fsdecode(raw))
     if not path.endswith(".py"):
         return
-    try:
-        root = ast.parse(data)
-    except (SyntaxError, ValueError):
-        return  # The differ separately requires successful compilation.
-    for n in ast.walk(root):
-        for _, module, name in import_bindings(n):
-            yield _absolute(path, module) + ("." + name if name else "")
-        if isinstance(n, ast.Constant) and isinstance(n.value, str):
-            if n.value.endswith(NATIVE):
-                yield from native_paths(path, n.value)
-            elif n.value.isidentifier() and n.value.isupper():
-                yield "env:" + n.value
-        elif isinstance(n, ast.Attribute) and n.attr.isupper():
-            yield "env:" + n.attr
+    if b"import" in data:
+        flat = data.replace(b"\\\r\n", b" ").replace(b"\\\n", b" ")
+        for src, items in _IMPORT.findall(flat):
+            if items.startswith(b"("):
+                items = re.sub(rb"#[^\n]*", b"", items[1:-1])
+            prefix = _absolute(path, os.fsdecode(src)) + "." if src else ""
+            for part in items.split(b","):
+                if token := part.split():
+                    yield prefix + os.fsdecode(token[0])
+    if b".cu" in data or b".h" in data or b".cc" in data or b".cpp" in data:
+        for raw in _SOURCE.findall(data):
+            yield from native_keys(path, os.fsdecode(raw))
+    for name in _ENV.findall(data):
+        yield "env:" + name.decode("ascii")
 
 
 def _reverse_imports(cache):
@@ -272,10 +294,27 @@ class SourceTree:
                     if e.is_dir():
                         stack.append((e.path, rel + "/"))
                     elif e.is_file():
-                        yield validate_rel_path(rel), Path(e.path), e.stat()
+                        yield validate_rel_path(rel), e
                     else:
                         raise InvalidSourcePathError(rel)
         self._watch = watch
+
+    def _index_file(self, entry):
+        path, e = entry
+        st = e.stat(follow_symlinks=False)
+        stamp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        cached = self._cache.get(path)
+        if cached and cached[0] == stamp:
+            return path, cached
+        data = Path(e.path).read_bytes()
+        return path, (stamp, hashlib.sha256(data).digest(), frozenset(_imports(path, data)))
+
+    def _index(self):
+        files = list(self._scan())
+        if len(files) < 512:
+            return dict(map(self._index_file, files))
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            return dict(executor.map(self._index_file, files))
 
     def manifest(self) -> tuple[str, dict[str, bytes]]:
         """Cache bytes by inode, size and both timestamps. Never trust mtime alone."""
@@ -289,23 +328,15 @@ class SourceTree:
                 else:
                     hashes[path] = hashlib.sha256(data).digest()
         else:
-            for path, fp, st in self._scan():
-                stamp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                if self._cache.get(path, (None,))[0] != stamp:
-                    self._importers = None
-                    data = fp.read_bytes()
-                    self._cache[path] = (
-                        stamp,
-                        hashlib.sha256(data).digest(),
-                        frozenset(_imports(path, data)),
-                    )
-                hashes[path] = self._cache[path][1]
-            if len(self._cache) != len(hashes):
-                self._importers = None
-                for path in self._cache.keys() - hashes.keys():
-                    del self._cache[path]
-            if self._importers is None:
-                self._importers = _reverse_imports(self._cache)
+            try:
+                index = self._index()
+            except BaseException:
+                self._watch = None
+                raise
+            if self._importers is None or index != self._cache:
+                self._importers = _reverse_imports(index)
+            self._cache = index
+            hashes = {path: value[1] for path, value in index.items()}
         self._manifest = _digest(b"tree", hashes), hashes
         return self._manifest[0], hashes.copy()
 
@@ -346,9 +377,9 @@ class SourceTree:
 
     def _boundary(self, domain, prefixes):
         hashes = {}
-        for path, sig in self.manifest()[1].items():
+        for path, sig in (self.manifest() if self._base else self._current())[1].items():
             if path.startswith(prefixes):
-                if path.endswith(".py"):
+                if domain != b"forward" and path.endswith(".py"):
                     if sig not in self._semantic_cache:
                         self._semantic_cache[sig] = _semantic(self.read_bytes(path))
                     sig = self._semantic_cache[sig]
@@ -358,6 +389,9 @@ class SourceTree:
     def weight_digest(self) -> str:
         """Conservative identity for unattested snapshots. Planning uses symbol dependencies."""
         return self._boundary(b"weights", WEIGHT_BOUNDARY_PREFIXES)
+
+    def weight_producer_digest(self):
+        return self._boundary(b"producers", WEIGHT_PRODUCER_PREFIXES)
 
     def forward_digest(self) -> str:
         return self._boundary(b"forward", FORWARD_BOUNDARY_PREFIXES)
@@ -390,7 +424,7 @@ class SourceTree:
             if any(str(parent) in files for parent in Path(path).parents):
                 raise InvalidSourcePathError(path)
         if base_digest is not None:
-            current, hashes = self.manifest()
+            current, hashes = self._current()
             if current != base_digest:
                 raise StaleTreeError("Stale base_digest")
             return hashes
@@ -409,7 +443,7 @@ class SourceTree:
         }
         view._base = self
         view._origin = self
-        view._semantic_cache = self._semantic_cache.copy()
+        view._semantic_cache = self._semantic_cache
         return view
 
     def stage(self, files: Mapping[str, str | None], base_digest: str) -> SourceTree:
@@ -517,6 +551,6 @@ class SourceTree:
                 except Exception as failure:  # noqa: BLE001 - attempt every undo
                     failures.append((p, str(failure)))
             if failures:
-                raise RuntimeError(f"Source rollback failed {failures}") from exc
+                raise SourceRollbackFailedError(f"Source rollback failed {failures}") from exc
             raise
         return undo

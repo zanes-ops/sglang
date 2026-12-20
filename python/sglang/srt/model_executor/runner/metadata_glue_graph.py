@@ -65,6 +65,7 @@ class MetadataGlueGraph:
         """Drop captured graphs (call when the runner recaptures its graphs —
         static buffers and backend state may have been rebuilt)."""
         self._states.clear()
+        self.disabled = False
 
     def note_not_routed(self) -> None:
         """A replay the caller prepared eagerly without calling ``run`` (padding,
@@ -126,10 +127,10 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        self._capture(attn_backend, fb_view, st)
+        self._capture(attn_backend, fb_view, st, key)
 
     @record_stage(Stage.GRAPHS)
-    def _capture(self, attn_backend, fb_view, st):
+    def _capture(self, attn_backend, fb_view, st, key=None):
         if self._capture_stream is None:
             self._capture_stream = torch.cuda.Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()

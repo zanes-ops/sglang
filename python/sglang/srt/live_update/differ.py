@@ -41,6 +41,7 @@ class ImportChange(msgspec.Struct, frozen=True, kw_only=True):
     # Attribute imported from ``module`` (``from module import imported_name as bound_name``),
     # or None for a plain ``import module as bound_name``.
     imported_name: str | None = None
+    aliased: bool = False
     local: bool = False
     used_only_by: tuple[str, ...] = ()
 
@@ -123,10 +124,16 @@ def _uses(old, new, name, functions, helper=False):
     return () if refs else tuple(used)
 
 
-def _imports(old, new, functions, issues, local=False):
+def _import_entries(node):
+    if isinstance(node, (ast.ImportFrom, ast.Import)):
+        for binding, alias in zip(import_bindings(node), node.names):
+            yield *binding, alias.asname is not None
+
+
+def _imports(old, new, functions, issues, local=False, helper_callers=None):
     def bindings(root):
         nodes = ast.walk(root) if local else root.body
-        return [b for n in nodes for b in import_bindings(n)]
+        return [b for n in nodes for b in _import_entries(n)]
 
     before, after = bindings(old), bindings(new)
     code = "LU_IMPORT_NOT_READY" if local else "LU_TOP_IMPORT"
@@ -134,8 +141,13 @@ def _imports(old, new, functions, issues, local=False):
         issues.append((code, "removed or reordered binding"))
     for binding in after:
         if binding not in before:
-            name, module, attr = binding
+            name, module, attr, aliased = binding
             users = _uses(old, new, name, functions)
+            if users and helper_callers:
+                expanded = []
+                for u in users:
+                    expanded.extend(helper_callers.get(u, (u,)))
+                users = tuple(dict.fromkeys(expanded))
             if not users or module.startswith(".") or name == "*" or module == "__future__":
                 issues.append((code, name))
             else:
@@ -143,6 +155,7 @@ def _imports(old, new, functions, issues, local=False):
                     module=module,
                     bound_name=name,
                     imported_name=attr,
+                    aliased=aliased,
                     used_only_by=users,
                     local=local,
                 )
@@ -184,27 +197,21 @@ def _markers(root):
     for n in ast.walk(root):
         if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) in names:
             yield owners.get(n, ""), ast.dump(n)
+        elif isinstance(n, ast.Name) and n.id in names:
+            yield "<ref>", n.id
+        elif isinstance(n, ast.Attribute) and n.attr in names:
+            yield "<attr>", n.attr
+        elif isinstance(n, ast.alias) and (n.name in names or (n.asname and n.asname in names)):
+            yield "<alias>", ast.dump(n)
 
 
-@lru_cache(maxsize=128)
-def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> FileDiff:
-    """Compare complete module skeletons and retain symbols even on refusal."""
-    try:
-        old, new = (parse_source(s or "") for s in (old_src, new_src))
-    except (SyntaxError, ValueError, UnicodeError, LookupError, RecursionError) as exc:
-        return FileDiff(refused=(str(exc),), issues=(("LU_INVALID_SOURCE", str(exc)),))
-    issues = []
-    if old_src is None or new_src is None:
-        issues.append(("LU_FILE_ADDED_DELETED", ""))
-    if sorted(_markers(old)) != sorted(_markers(new)):
-        issues.append(("LU_POLICY_CHANGED", ""))
+def _compare(old, new, aliases, issues):
     left, right = dict(_functions(old)), dict(_functions(new))
     for root, definitions in ((old, left), (new, right)):
         for name, fn in _functions(root):
             if definitions.get(name) is not fn:
                 definitions.pop(name, None)
-    aliases = unsafe_aliases(new)
-    symbols, changed, kernels, kernel_symbols, added, imports = [], {}, [], [], [], []
+    symbols, changed, kernels, kernel_symbols, imports = [], {}, [], [], []
     for name in dict.fromkeys((*left, *right)):
         a, b = left.get(name), right.get(name)
         if a and b and ast.dump(a) == ast.dump(b):
@@ -236,8 +243,12 @@ def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> Fil
                 if len(issues) == count:
                     changed[name] = b
 
-    helpers = []
-    for name in sorted(right.keys() - left.keys()) if old_src is not None else ():
+    return left, right, symbols, changed, kernels, kernel_symbols, imports
+
+
+def _helpers(old, new, left, right, changed, aliases, issues):
+    helpers, added = [], []
+    for name in sorted(right.keys() - left.keys()) if old is not None else ():
         fn = right[name]
         if (
             "." not in name
@@ -256,8 +267,30 @@ def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> Fil
             helpers.append(fn)
         else:
             issues.append(("LU_NEW_HELPER", name))
+    return helpers, added
+
+
+@lru_cache(maxsize=128)
+def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> FileDiff:
+    """Compare complete module skeletons and retain symbols even on refusal."""
+    try:
+        old, new = (parse_source(s or "") for s in (old_src, new_src))
+    except (SyntaxError, ValueError, UnicodeError, LookupError, RecursionError) as exc:
+        return FileDiff(refused=(str(exc),), issues=(("LU_INVALID_SOURCE", str(exc)),))
+    issues = []
+    if old_src is None or new_src is None:
+        issues.append(("LU_FILE_ADDED_DELETED", ""))
+    if sorted(_markers(old)) != sorted(_markers(new)):
+        issues.append(("LU_POLICY_CHANGED", ""))
+    aliases = unsafe_aliases(new)
+    left, right, symbols, changed, kernels, kernel_symbols, imports = _compare(old, new, aliases, issues)
+    helpers, added = _helpers(
+        old if old_src is not None else None, new, left, right, changed, aliases, issues
+    )
     if old_src is not None and new_src is not None:
-        imports.extend(_imports(old, new, changed, issues))
+        helper_fns = {a.qualname: h for a, h in zip(added, helpers)}
+        helper_callers = {a.qualname: a.callers for a in added}
+        imports.extend(_imports(old, new, {**changed, **helper_fns}, issues, helper_callers=helper_callers))
     extra = {i.bound_name for i in imports if not i.local}
     structural = _layout(old, left) != _layout(new, right, helpers, extra)
     if structural and old_src is not None and new_src is not None:

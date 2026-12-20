@@ -88,6 +88,15 @@ def undeclared_routes(app: Any) -> list[str]:
     )
 
 
+def _strip_root_path(scope: dict) -> str:
+    raw = scope.get("path", "")
+    rp = (scope.get("root_path") or "").rstrip("/")
+    if rp and (raw == rp or raw.startswith(rp + "/")):
+        stripped = raw[len(rp) :]
+        return stripped or "/"
+    return raw
+
+
 def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
     """Best-effort resolve the auth level of the route Starlette's router picks,
     a wrong method included, so it is refused at that route's level before 405."""
@@ -95,13 +104,15 @@ def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
     # required unless you actually use the middleware / route matching).
     from starlette.routing import Match
 
+    norm_path = _strip_root_path(scope)
+    norm_scope = {**scope, "path": norm_path, "root_path": ""}
     partial = None
     for prefix, route in _iter_leaf_routes(app.router.routes):
-        if not scope["path"].startswith(prefix):
+        if not norm_path.startswith(prefix):
             continue
         try:
             match, _ = route.matches(
-                {**scope, "path": scope["path"][len(prefix) :]} if prefix else scope
+                {**norm_scope, "path": norm_path[len(prefix) :]} if prefix else norm_scope
             )
         except Exception:
             continue
@@ -139,17 +150,6 @@ def decide_request_auth(
       scraping without embedding secrets.
     - We match them by prefix to cover common variants like /health_generate.
     """
-    if method == "OPTIONS":
-        return AuthDecision(allowed=True)
-
-    if (
-        path.startswith("/health")
-        or path.startswith("/liveness")
-        or path.startswith("/ready")
-        or path.startswith("/metrics")
-    ):
-        return AuthDecision(allowed=True)
-
     def _check_bearer_token(
         authorization_header: Optional[str], expected_token: str
     ) -> bool:
@@ -161,13 +161,18 @@ def decide_request_auth(
             return False
         return secrets.compare_digest(parts[1], expected_token)
 
-    # Force-auth endpoints: only admin_api_key can unlock them; if admin_api_key is unset,
-    # reject them unconditionally (explicitly "not allowed").
+    if method == "OPTIONS":
+        return AuthDecision(allowed=True)
+
+    # Force-auth endpoints ALWAYS take precedence over health/metrics prefix exemptions.
     if auth_level == AuthLevel.ADMIN_FORCE:
         if not admin_api_key:
             return AuthDecision(allowed=False, error_status_code=403)
         if not _check_bearer_token(authorization_header, admin_api_key):
             return AuthDecision(allowed=False)
+        return AuthDecision(allowed=True)
+
+    if path.startswith(("/health", "/liveness", "/ready", "/metrics")):
         return AuthDecision(allowed=True)
 
     # Optional-auth endpoints:
@@ -218,7 +223,7 @@ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
             api_key, admin_api_key = get_keys()
             decision = decide_request_auth(
                 method=scope.get("method", "GET"),
-                path=scope["path"],
+                path=_strip_root_path(scope),
                 authorization_header=Headers(scope=scope).get("Authorization"),
                 api_key=api_key,
                 admin_api_key=admin_api_key,

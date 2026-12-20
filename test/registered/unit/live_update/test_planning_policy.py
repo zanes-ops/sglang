@@ -1356,5 +1356,47 @@ def test_shared_launcher_blocks_both_headers_in_any_order(tmp_path):
         )
 
 
+@pytest.mark.parametrize("literal", ['"repack.cuh"', 'f"gemm/tiny_gemm/{name}.cuh"'])
+def test_jit_literal_and_directory_prefix_propagate_to_weight_caller(tmp_path, literal):
+    tree = SourceTree(str(tmp_path))
+    wrapper = "kernels/ops/example.py"
+    header = "kernels/jit/csrc/gemm/tiny_gemm/repack.cuh"
+    tree.write(
+        {
+            header: "old",
+            wrapper: f"def build(name): return load_jit(cuda_files=[{literal}])",
+        }
+    )
+    rec = rank(wrapper + "::build", (Stage.WEIGHTS,))
+    assert plan([edit(header, "old", "new")], [rec], tree, **NATIVE).reload_weights
+
+
+def test_platform_branch_is_not_module_execution(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    header = "kernels/jit/csrc/elementwise/activation.cuh"
+    path = "srt/layers/activation.py"
+    tree.write(
+        {
+            header: "old",
+            path: 'if _is_cuda:\n    def silu_and_mul(): return load_jit(cuda_files=["elementwise/activation.cuh"])',
+        }
+    )
+    rec = rank(path + "::silu_and_mul", (Stage.FWD,))
+    p = plan([edit(header, "old", "new")], [rec], tree, **NATIVE)
+    assert p.level == Level.MODEL_FORWARD and p.live_eligible and not p.reload_weights
+
+
+def test_per_request_logprobs_outputs_are_distinct_from_persistent_cache():
+    old = "def get_top_logprobs_chunk(top_logprobs_val, x):\n    top_logprobs_val.append(x)\n"
+    for name, protected in [
+        ("top_logprobs_val", False),
+        ("top_logprobs_idx", False),
+        ("logprobs_cache", True),
+    ]:
+        src = old.replace("top_logprobs_val", name)
+        result = diff_source(src, src.replace("append(x)", "append(x+1)"))
+        assert bool(result.refused) is protected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

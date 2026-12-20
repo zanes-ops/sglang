@@ -67,6 +67,10 @@ class RankStepReply(msgspec.Struct, frozen=True, kw_only=True):
     ok: bool = True
     busy: bool = False
     weights_corrupted: bool = False
+    can_stash_graphs: bool = False
+    stashed_graph_epoch: str = ""
+    free_bytes: int = 0
+    refresh_deepgemm: bool = False
     error: str = ""
     record: Optional[StageRecord] = None
     previous_kernels: tuple[KernelBuild, ...] = ()
@@ -103,6 +107,7 @@ class LiveUpdateReply(msgspec.Struct, frozen=True, kw_only=True):
     tx_id: str = ""
     error_code: str = ""
     tree_digest: str = ""
+    graph_action: str = ""
     plan: Optional[Plan] = None
     status: Optional[LiveUpdateStatus] = None
     capabilities: Optional[dict[str, Any]] = None
@@ -181,6 +186,7 @@ class RankUpdater:
         self._snapshot_fn = snapshot_fn or recorder.snapshot
         self._resolve_mod = module_resolver or (lambda rel: sys.modules.get(_rel_to_mod_name(rel)))
         self._tx: Optional[_RankTx] = None
+        self._last_committed_swaps: list[tuple[types.ModuleType, str, tuple[str, ...], swap.SwapReport]] = []
 
     def _reply(self, tx_id: str, step: RankStep, **kw: Any) -> RankStepReply:
         return RankStepReply(
@@ -206,6 +212,7 @@ class RankUpdater:
         files: Optional[Mapping[str, Optional[str]]] = None,
         plan: Optional[Plan] = None,
         kernel_builds: Sequence[KernelBuild] = (),
+        stash_epoch: str = "",
     ) -> RankStepReply:
         try:
             if step == RankStep.SNAPSHOT:
@@ -219,7 +226,16 @@ class RankUpdater:
                     self._scheduler.set_live_update_gate(False)
                     return self._reply(tx_id, step, ok=False, busy=True, error="Rank scheduler is busy")
                 self._tx = _RankTx(tx_id=tx_id, phase="quiesced")
-                return self._reply(tx_id, step, record=self._snapshot_fn())
+                can_stash_fn = getattr(self._scheduler, "can_stash_cuda_graphs", None)
+                can_stash = bool(can_stash_fn()) if callable(can_stash_fn) else False
+                stashed_ep = str(getattr(self._scheduler, "stashed_graph_epoch", "") or "")
+                return self._reply(
+                    tx_id,
+                    step,
+                    record=self._snapshot_fn(),
+                    can_stash_graphs=can_stash,
+                    stashed_graph_epoch=stashed_ep,
+                )
 
             if step == RankStep.ABORT:
                 tx = self._tx
@@ -254,11 +270,18 @@ class RankUpdater:
                 release_graphs = plan.level == Level.MODEL_FORWARD
                 if release_graphs:
                     tx.graphs_released = True
-                tx.baseline_sig = stages.teardown_before_swap(
-                    self._scheduler,
-                    invalidate_archive=plan.invalidate_graph_archive,
-                    release_graphs=release_graphs,
-                )
+                if release_graphs and stash_epoch and callable(getattr(self._scheduler, "stash_cuda_graphs", None)):
+                    tx.baseline_sig = stages.stash_before_swap(
+                        self._scheduler,
+                        epoch=stash_epoch,
+                        invalidate_archive=plan.invalidate_graph_archive,
+                    )
+                else:
+                    tx.baseline_sig = stages.teardown_before_swap(
+                        self._scheduler,
+                        invalidate_archive=plan.invalidate_graph_archive,
+                        release_graphs=release_graphs,
+                    )
 
                 try:
                     fn_targets: dict[str, list[str]] = {}
@@ -328,6 +351,7 @@ class RankUpdater:
                         stages.capture_scheduler_invariants(raw_sched),
                         graph_changed=(p.level == Level.MODEL_FORWARD),
                     )
+                    free_b, ref_dg = stages.verify_serving_headroom(raw_sched)
                 except WeightCorruptedError as wexc:
                     return self._reply(tx_id, step, ok=False, weights_corrupted=True, error=str(wexc))
                 except Exception as exc:
@@ -339,12 +363,86 @@ class RankUpdater:
                         corrupted = True
                     return self._reply(tx_id, step, ok=False, weights_corrupted=corrupted, error=f"{type(exc).__name__}: {exc}")
                 tx.phase = "verified"
-                return self._reply(tx_id, step)
+                return self._reply(tx_id, step, free_bytes=free_b, refresh_deepgemm=ref_dg)
+
+            if step == RankStep.UNDO:
+                if tx.phase != "quiesced":
+                    return self._reply(tx_id, step, ok=False, error=f"Invalid phase {tx.phase!r} for UNDO")
+                raw_sched = getattr(self._scheduler, "scheduler", self._scheduler)
+                tx.invariants_before = stages.capture_scheduler_invariants(raw_sched)
+                tx.baseline_sig = self._scheduler.capture_model_signature()
+                tx.plan = plan
+                try:
+                    if stash_epoch:
+                        tx.graphs_released = True
+                        try:
+                            self._scheduler.release_cuda_graphs(evict_stash=False)  # type: ignore[call-arg]
+                        except TypeError:
+                            self._scheduler.release_cuda_graphs()
+
+                    new_map = dict(files or {})
+                    old_map = dict(old_files or {})
+                    if self._last_committed_swaps:
+                        for mod_obj, _, targets, rep in reversed(self._last_committed_swaps):
+                            swap.rollback(rep)
+                        for rel, orig_s in sorted(new_map.items()):
+                            if rel.endswith(".py") and orig_s is not None:
+                                mod_obj = self._resolve_mod(rel)
+                                if mod_obj is not None:
+                                    swap.verify(mod_obj, orig_s)
+                    else:
+                        for rel, orig_s in sorted(new_map.items()):
+                            cur_s = old_map.get(rel)
+                            if not rel.endswith(".py") or orig_s is None or cur_s is None or orig_s == cur_s:
+                                continue
+                            mod_obj = self._resolve_mod(rel)
+                            if mod_obj is not None:
+                                rep = swap.apply(mod_obj, cur_s, orig_s)
+                                swap.verify(mod_obj, orig_s, targets=rep.functions or None)
+
+                    for adapter in self._kernels:
+                        kbs = [kb for kb in kernel_builds if kb.family == adapter.family or (not kb.family and adapter.owns(kb.name))]
+                        if kbs:
+                            adapter.activate(kbs)
+                            adapter.verify(kbs)
+
+                    self._resets.run_resets()
+                    if stash_epoch:
+                        restored_sig = self._scheduler.restore_stashed_cuda_graphs(stash_epoch)  # type: ignore[attr-defined]
+                        self._scheduler.verify_model_signature(restored_sig)
+                    else:
+                        self._scheduler.verify_model_signature(tx.baseline_sig)
+
+                    if not self._scheduler.flush_cache():
+                        raise RuntimeError("flush_cache returned False during UNDO")
+                    stages.verify_scheduler_invariants(
+                        tx.invariants_before or {},
+                        stages.capture_scheduler_invariants(raw_sched),
+                        graph_changed=bool(stash_epoch),
+                    )
+                    free_b, ref_dg = stages.verify_serving_headroom(raw_sched)
+                except WeightCorruptedError as wexc:
+                    return self._reply(tx_id, step, ok=False, weights_corrupted=True, error=str(wexc))
+                except Exception as exc:
+                    corrupted = True
+                    try:
+                        self._scheduler.verify_model_signature(tx.baseline_sig)
+                        corrupted = False
+                    except Exception:
+                        corrupted = True
+                    return self._reply(tx_id, step, ok=False, weights_corrupted=corrupted, error=f"{type(exc).__name__}: {exc}")
+                self._last_committed_swaps = []
+                tx.phase = "verified"
+                return self._reply(tx_id, step, free_bytes=free_b, refresh_deepgemm=ref_dg)
 
             if step == RankStep.FINALIZE:
                 if tx.phase != "verified":
                     return self._reply(tx_id, step, ok=False, error=f"Invalid phase {tx.phase!r} for FINALIZE")
+                if stash_epoch.startswith("dg_budget:"):
+                    stages.refresh_deepgemm_budget(int(stash_epoch.split(":", 1)[1]))
                 reenter = bool(tx.plan and tx.plan.reenter_event_loop)
+                if tx.swapped is not None:
+                    self._last_committed_swaps = list(tx.swapped)
                 self._tx = None
                 self._scheduler.set_live_update_gate(False)
                 if reenter:
@@ -396,6 +494,12 @@ class _PrevCommit:
     committed_digest: str
     undo_patch: dict[str, Optional[bytes]]
     prev_kernels: tuple[KernelBuild, ...]
+    old_text: dict[str, Optional[str]] | None = None
+    new_text: dict[str, Optional[str]] | None = None
+    level: Level = Level.SWAP_ONLY
+    reenter_event_loop: bool = False
+    was_live_commit: bool = False
+    was_noop_commit: bool = False
 
 
 class LiveUpdateManager:
@@ -494,6 +598,7 @@ class LiveUpdateManager:
         message: str = "",
         error_code: str = "",
         tx_id: str = "",
+        graph_action: str = "",
         plan: Optional[Plan] = None,
         capabilities: Optional[dict[str, Any]] = None,
         seconds: Optional[dict[str, float]] = None,
@@ -505,6 +610,7 @@ class LiveUpdateManager:
             tx_id=tx_id,
             error_code=error_code,
             tree_digest=st.tree_digest,
+            graph_action=graph_action,
             plan=plan,
             status=st,
             capabilities=capabilities,
@@ -719,11 +825,13 @@ class LiveUpdateManager:
         files: Optional[Mapping[str, Optional[str]]] = None,
         plan: Optional[Plan] = None,
         kernel_builds: Sequence[KernelBuild] = (),
+        stash_epoch: str = "",
     ) -> list[RankStepReply]:
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError(f"Deadline expired before {step.value}")
         exp_ranks = self._expected_ranks()
+        extra_kw = {"stash_epoch": stash_epoch} if stash_epoch else {}
         replies = self._supervisor.run_rank_step(
             tx_id=tx_id,
             step=step,
@@ -732,6 +840,7 @@ class LiveUpdateManager:
             plan=plan,
             kernel_builds=kernel_builds,
             deadline_s=rem,
+            **extra_kw,  # type: ignore[call-arg]
         )
         by_rk = {r.rank: r for r in replies}
         if len(by_rk) != len(exp_ranks):
@@ -778,6 +887,12 @@ class LiveUpdateManager:
         prev_kernels: tuple[KernelBuild, ...],
         applied_kernels: Sequence[KernelBuild],
         is_rollback: bool,
+        old_text: Optional[dict[str, Optional[str]]] = None,
+        new_text: Optional[dict[str, Optional[str]]] = None,
+        level: Level = Level.SWAP_ONLY,
+        reenter_event_loop: bool = False,
+        was_live_commit: bool = False,
+        was_noop_commit: bool = False,
     ) -> None:
         for rel, orig_b in undo_bytes.items():
             if rel not in self._launch_undo:
@@ -799,6 +914,12 @@ class LiveUpdateManager:
                 committed_digest=after_digest,
                 undo_patch=undo_bytes,
                 prev_kernels=prev_kernels,
+                old_text=dict(old_text) if old_text is not None else None,
+                new_text=dict(new_text) if new_text is not None else None,
+                level=level,
+                reenter_event_loop=reenter_event_loop,
+                was_live_commit=was_live_commit,
+                was_noop_commit=was_noop_commit,
             )
             self._updates += 1
         self._last_good_digest = after_digest
@@ -946,10 +1067,15 @@ class LiveUpdateManager:
                 prev_kernels=(),
                 applied_kernels=(),
                 is_rollback=is_rollback,
+                level=Level.SWAP_ONLY,
+                was_live_commit=True,
+                was_noop_commit=True,
             )
             self._state = EngineState.SERVING
             secs["total"] = round(time.monotonic() - t0, 4)
-            return self._reply(True, tx_id=tx_id, message=fresh_plan.level.value, plan=fresh_plan, seconds=secs)
+            return self._reply(
+                True, tx_id=tx_id, message=fresh_plan.level.value, graph_action="noop", plan=fresh_plan, seconds=secs
+            )
 
         # Publish candidate bytes to engine SourceTree BEFORE SWAP_AND_FLUSH
         try:
@@ -963,6 +1089,13 @@ class LiveUpdateManager:
             return self._abort_or_unhealthy(tx_id, deadline, error_code="write_failed", message=str(exc))
 
         destructive = fresh_plan.level == Level.MODEL_FORWARD
+        use_stash = (
+            destructive
+            and not is_rollback
+            and not fresh_plan.rebuild_backends
+            and all(r.can_stash_graphs for r in q_reps)
+        )
+        stash_epoch = cand.base_digest if use_stash else ""
 
         # 2. Barrier SWAP_AND_FLUSH
         tsw = time.monotonic()
@@ -975,6 +1108,7 @@ class LiveUpdateManager:
                 files=cand.new_text,
                 plan=fresh_plan,
                 kernel_builds=cand.kernel_builds,
+                stash_epoch=stash_epoch,
             )
         except Exception as exc:
             if not destructive:
@@ -1026,10 +1160,15 @@ class LiveUpdateManager:
                 undo_to_last_good=undo_bytes, reload_weights=w_corrupt, deadline=deadline, reason=f"REBUILD_AND_VERIFY failed ({err})"
             )
 
-        # 4. Barrier FINALIZE
+        # 4. Barrier FINALIZE (unanimously refreshes DeepGEMM MoE budget when active)
+        dg_tok = (
+            f"dg_budget:{min(r.free_bytes for r in rb_reps)}"
+            if rb_reps and all(r.refresh_deepgemm and r.free_bytes > 0 for r in rb_reps)
+            else ""
+        )
         tfin = time.monotonic()
         try:
-            fin_reps = self._quorum_step(tx_id, RankStep.FINALIZE, deadline)
+            fin_reps = self._quorum_step(tx_id, RankStep.FINALIZE, deadline, stash_epoch=dg_tok)
             if any(not r.ok for r in fin_reps):
                 raise RuntimeError("; ".join(f"rank[{r.rank}]: {r.error}" for r in fin_reps if not r.ok))
         except Exception as exc:
@@ -1046,10 +1185,19 @@ class LiveUpdateManager:
             prev_kernels=prev_kernels,
             applied_kernels=cand.kernel_builds,
             is_rollback=is_rollback,
+            old_text=cand.old_text,
+            new_text=cand.new_text,
+            level=fresh_plan.level,
+            reenter_event_loop=fresh_plan.reenter_event_loop,
+            was_live_commit=True,
+            was_noop_commit=False,
         )
         self._state = EngineState.SERVING
         secs["total"] = round(time.monotonic() - t0, 4)
-        return self._reply(True, tx_id=tx_id, message=fresh_plan.level.value, plan=fresh_plan, seconds=secs)
+        g_action = "recapture" if destructive else "keep"
+        return self._reply(
+            True, tx_id=tx_id, message=fresh_plan.level.value, graph_action=g_action, plan=fresh_plan, seconds=secs
+        )
 
     def commit(
         self,
@@ -1100,6 +1248,137 @@ class LiveUpdateManager:
             finally:
                 cand.discard()
 
+    def _try_fast_undo(self, prev: _PrevCommit, cur_digest: str, deadline: float) -> Optional[LiveUpdateReply]:
+        """Attempt 0-recompile / 0-recapture FAST_UNDO; returns None if full recapture rollback is needed."""
+        t0 = time.monotonic()
+        secs: dict[str, float] = {}
+        tx_id = uuid.uuid4().hex[:16]
+        self._state = EngineState.UPDATING
+
+        tq = time.monotonic()
+        try:
+            q_reps = self._quorum_step(tx_id, RankStep.QUIESCE, deadline)
+        except Exception as exc:
+            return self._abort_or_unhealthy(tx_id, deadline, error_code="quiesce_failed", message=str(exc))
+        secs["quiesce"] = round(time.monotonic() - tq, 4)
+
+        if any(not r.ok for r in q_reps):
+            busy = any(r.busy for r in q_reps)
+            err = "; ".join(f"rank[{r.rank}]: {r.error}" for r in q_reps if not r.ok)
+            return self._abort_or_unhealthy(tx_id, deadline, error_code="busy" if busy else "quiesce_failed", message=err, seconds=secs)
+
+        if prev.was_noop_commit:
+            try:
+                redo_bytes = self._source_tree.write_bytes(prev.undo_patch, cur_digest)
+                after_digest = self._refresh_cached_digests()
+                if after_digest != prev.prev_digest:
+                    self._source_tree.write_bytes(redo_bytes)
+                    self._refresh_cached_digests()
+                    return self._abort_or_unhealthy(tx_id, deadline, error_code="rollback_digest_mismatch", message="Rollback digest mismatch")
+            except SourceRollbackFailedError as exc:
+                self._abort_quiesced(tx_id, deadline)
+                self._enter_unhealthy(str(exc))
+                return self._reply(False, tx_id=tx_id, error_code="unhealthy", message=str(exc))
+            except Exception as exc:
+                return self._abort_or_unhealthy(tx_id, deadline, error_code="write_failed", message=str(exc))
+            if not self._abort_quiesced(tx_id, deadline):
+                return self._recover_to_last_good(undo_to_last_good=None, reload_weights=False, deadline=deadline, reason="ABORT failed after noop undo")
+            self._prev = None
+            self._updates = max(0, self._updates - 1)
+            self._last_good_digest = after_digest
+            self._state = EngineState.SERVING
+            secs["total"] = round(time.monotonic() - t0, 4)
+            return self._reply(True, tx_id=tx_id, message=prev.level.value, graph_action="noop", seconds=secs)
+
+        can_restore_stash = (
+            prev.level == Level.MODEL_FORWARD
+            and bool(prev.prev_digest)
+            and all(r.stashed_graph_epoch == prev.prev_digest for r in q_reps)
+        )
+        if prev.level == Level.MODEL_FORWARD and not can_restore_stash:
+            # Unanimous fallback to full recapture rollback when any rank lacks the stashed epoch
+            if not self._abort_quiesced(tx_id, deadline):
+                self._enter_unhealthy("ABORT failed before recapture rollback fallback")
+                return self._reply(False, tx_id=tx_id, error_code="unhealthy", message=self._last_error)
+            self._state = EngineState.SERVING
+            return None
+
+        try:
+            redo_bytes = self._source_tree.write_bytes(prev.undo_patch, cur_digest)
+            after_digest = self._refresh_cached_digests()
+            if after_digest != prev.prev_digest:
+                self._source_tree.write_bytes(redo_bytes)
+                self._refresh_cached_digests()
+                return self._abort_or_unhealthy(tx_id, deadline, error_code="rollback_digest_mismatch", message="Rollback digest mismatch")
+        except SourceRollbackFailedError as exc:
+            self._abort_quiesced(tx_id, deadline)
+            self._enter_unhealthy(str(exc))
+            return self._reply(False, tx_id=tx_id, error_code="unhealthy", message=str(exc))
+        except Exception as exc:
+            return self._abort_or_unhealthy(tx_id, deadline, error_code="write_failed", message=str(exc))
+
+        undo_plan = Plan(level=prev.level, reenter_event_loop=prev.reenter_event_loop)
+        tu = time.monotonic()
+        try:
+            u_reps = self._quorum_step(
+                tx_id,
+                RankStep.UNDO,
+                deadline,
+                old_files=prev.new_text,
+                files=prev.old_text,
+                plan=undo_plan,
+                kernel_builds=prev.prev_kernels,
+                stash_epoch=(prev.prev_digest if can_restore_stash else ""),
+            )
+        except Exception as exc:
+            return self._recover_to_last_good(
+                undo_to_last_good=None, reload_weights=can_restore_stash, deadline=deadline, reason=f"UNDO transport failed: {exc}"
+            )
+        secs["undo"] = round(time.monotonic() - tu, 4)
+
+        if any(not r.ok for r in u_reps):
+            err = "; ".join(f"rank[{r.rank}]: {r.error}" for r in u_reps if not r.ok)
+            w_corrupt = any(r.weights_corrupted for r in u_reps)
+            return self._recover_to_last_good(
+                undo_to_last_good=None, reload_weights=w_corrupt, deadline=deadline, reason=f"UNDO failed ({err})"
+            )
+
+        dg_tok = (
+            f"dg_budget:{min(r.free_bytes for r in u_reps)}"
+            if u_reps and all(r.refresh_deepgemm and r.free_bytes > 0 for r in u_reps)
+            else ""
+        )
+        tfin = time.monotonic()
+        try:
+            fin_reps = self._quorum_step(tx_id, RankStep.FINALIZE, deadline, stash_epoch=dg_tok)
+            if any(not r.ok for r in fin_reps):
+                raise RuntimeError("; ".join(f"rank[{r.rank}]: {r.error}" for r in fin_reps if not r.ok))
+        except Exception as exc:
+            return self._recover_to_last_good(
+                undo_to_last_good=None, reload_weights=False, deadline=deadline, reason=f"UNDO FINALIZE failed: {exc}"
+            )
+        secs["finalize"] = round(time.monotonic() - tfin, 4)
+
+        for kb in prev.prev_kernels:
+            if kb.is_baseline:
+                self._active_kernels.pop(kb.name, None)
+            else:
+                self._active_kernels[kb.name] = kb
+        self._prev = None
+        self._updates = max(0, self._updates - 1)
+        self._last_good_digest = after_digest
+        self._last_error = ""
+        self._state = EngineState.SERVING
+        secs["total"] = round(time.monotonic() - t0, 4)
+        return self._reply(
+            True,
+            tx_id=tx_id,
+            message=prev.level.value,
+            graph_action=("restore" if can_restore_stash else "undo"),
+            plan=undo_plan,
+            seconds=secs,
+        )
+
     def rollback(self, tx_id: str = "", base_digest: str = "", deadline_s: float = 120.0) -> LiveUpdateReply:
         deadline = time.monotonic() + deadline_s
         with self._lock:
@@ -1123,6 +1402,10 @@ class LiveUpdateManager:
                 )
 
             self._clear_pending()
+            if prev.was_live_commit:
+                fast_rep = self._try_fast_undo(prev, cur_digest, deadline)
+                if fast_rep is not None:
+                    return fast_rep
             try:
                 roster = tuple(self._supervisor.expected_processes())
                 records = self._supervisor.collect_records(deadline_s=min(30.0, deadline_s))
@@ -1398,6 +1681,7 @@ def handle_scheduler_live_update_step(
                 files=getattr(recv_req, "files", None),
                 plan=plan_obj,
                 kernel_builds=kbs,
+                stash_epoch=str(getattr(recv_req, "stash_epoch", "") or ""),
             )
         rep_dict = msgspec.to_builtins(rep)
     except Exception as exc:
@@ -1424,7 +1708,7 @@ def decode_rank_step_replies(wire_outputs: Sequence[Any]) -> list[RankStepReply]
     for raw in raw_list:
         if not isinstance(raw, dict) or "ok" not in raw:
             raise RuntimeError(f"Missing required 'ok' in RankStepReply payload: {raw!r}")
-        for bfield in ("ok", "busy", "weights_corrupted"):
+        for bfield in ("ok", "busy", "weights_corrupted", "can_stash_graphs", "refresh_deepgemm"):
             if bfield in raw and type(raw[bfield]) is not bool:
                 raise RuntimeError(f"Non-boolean {bfield}={raw[bfield]!r} in RankStepReply")
         for ifield in ("rank", "pid", "generation"):
@@ -1454,6 +1738,7 @@ def format_live_update_reply(reply: LiveUpdateReply) -> Any:
         error_code=reply.error_code,
         tree_digest=reply.tree_digest,
         level=p.level.value if p is not None else "",
+        graph_action=reply.graph_action,
         reload_weights=p.reload_weights if p is not None else False,
         invalidate_graph_archive=p.invalidate_graph_archive if p is not None else False,
         diagnostics=msgspec.to_builtins(list(p.diagnostics)) if p is not None else [],

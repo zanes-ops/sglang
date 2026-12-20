@@ -168,11 +168,13 @@ class HttpWorkerSupervisor:
         plan=None,
         kernel_builds=(),
         deadline_s=120.0,
+        stash_epoch="",
     ):
         outputs = self._request(
             deadline_s,
             tx_id=tx_id,
             step=step.value,
+            stash_epoch=stash_epoch,
             old_files=dict(old_files or {}),
             files=dict(files or {}),
             plan_payload=msgspec.to_builtins(plan) if plan is not None else None,

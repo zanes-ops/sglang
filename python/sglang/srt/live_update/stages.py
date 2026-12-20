@@ -185,6 +185,44 @@ def verify_scheduler_invariants(
             raise RuntimeError(f"CUDA graph coverage shrank on {field}: {ov} -> {nv}")
 
 
+def verify_serving_headroom(scheduler: Any) -> tuple[int, bool]:
+    """Verify post-rebuild free HBM covers sampling/transient serving reserves; return (free_bytes, refresh_deepgemm)."""
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else None
+    torch_mod = sys.modules.get("torch")
+    if runner is None or torch_mod is None or not torch_mod.cuda.is_available():
+        return (0, False)
+    from sglang.srt.environ import envs
+    from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
+
+    floor = envs.SGLANG_LIVE_UPDATE_MIN_FREE_MIB.get()
+    if floor < 0:
+        raise ValueError("SGLANG_LIVE_UPDATE_MIN_FREE_MIB must be non-negative")
+    sampling = getattr(runner, "sampling_prewarm_result", None)
+    sampling_bytes = 0 if graph_pool_borrow_enabled() else int(getattr(sampling, "sampling_headroom_bytes", 0) or 0)
+    reserve = max(floor << 20, sampling_bytes, int(getattr(runner, "post_capture_transient_bytes", 0) or 0))
+    free_bytes = int(torch_mod.cuda.mem_get_info()[0])
+    if free_bytes < reserve:
+        raise RuntimeError(
+            f"GPU serving headroom short by {reserve - free_bytes} bytes "
+            f"(free={free_bytes}, reserve={reserve}); candidate graph bloated HBM"
+        )
+    cg_setup = sys.modules.get("sglang.srt.model_executor.model_runner_components.cuda_graph_setup")
+    refresh = bool(
+        getattr(cg_setup, "_deep_gemm_layout_memory_budget_initialized", False)
+        and envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.get().lower() == "auto"
+    )
+    return (free_bytes, refresh)
+
+
+def refresh_deepgemm_budget(min_free_bytes: int) -> None:
+    if min_free_bytes <= 0:
+        return
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import set_masked_standard_layout_memory_budget
+
+    set_masked_standard_layout_memory_budget(min_free_bytes, all_rank=True)
+
+
 def register_builtin_resets(resets: ResetRegistry, scheduler: Any) -> None:
     """Register cross-module caches and auxiliary graph runners cleared before rebuild."""
 
@@ -235,7 +273,54 @@ def _has_cuda_tensor(obj: Any, seen: set[int], depth: int = 0) -> bool:
     return False
 
 
-def clear_sglang_lru_caches(*, preserve_cuda_tensors: bool = False) -> int:
+def named_buffers_signature() -> tuple[tuple[str, int, int, str, str, tuple[int, ...], tuple[int, ...]], ...]:
+    """Read-only scalar snapshot of Tensor entries in RuntimeContext.resources.buffers."""
+    rc_mod = sys.modules.get("sglang.srt.runtime_context")
+    get_res = getattr(rc_mod, "get_resources", None) if rc_mod is not None else None
+    if not callable(get_res):
+        return ()
+    try:
+        bufs = getattr(get_res(), "buffers", None)
+    except Exception:
+        return ()
+    if not isinstance(bufs, dict):
+        return ()
+    out: list[tuple[str, int, int, str, str, tuple[int, ...], tuple[int, ...]]] = []
+    for name in sorted(bufs):
+        val = bufs[name]
+        if type(val).__name__ == "Tensor" and hasattr(val, "data_ptr") and hasattr(val, "shape"):
+            out.append((
+                str(name),
+                int(val.data_ptr()),
+                int(val.numel() * val.element_size()),
+                str(val.dtype),
+                str(val.device),
+                tuple(val.shape),
+                tuple(val.stride()),
+            ))
+    return tuple(out)
+
+
+def _collect_cuda_tensors(obj: Any, out: list[Any], seen: set[int], depth: int = 0) -> None:
+    if depth > 6 or obj is None or type(obj).__name__ == "LazyImport" or id(obj) in seen:
+        return
+    seen.add(id(obj))
+    if type(obj).__name__ == "Tensor" and getattr(obj, "is_cuda", False) is True:
+        out.append(obj)
+        return
+    if isinstance(obj, dict):
+        for v in list(obj.values()):
+            _collect_cuda_tensors(v, out, seen, depth + 1)
+    elif isinstance(obj, (tuple, list, set, frozenset)):
+        for x in obj:
+            _collect_cuda_tensors(x, out, seen, depth + 1)
+
+
+def clear_sglang_lru_caches(
+    *,
+    preserve_cuda_tensors: bool = False,
+    pinned_cuda_tensors: Optional[list[Any]] = None,
+) -> int:
     """Clear ``functools.lru_cache`` / ``functools.cache`` across loaded ``sglang.*`` modules."""
     import gc
 
@@ -249,6 +334,9 @@ def clear_sglang_lru_caches(*, preserve_cuda_tensors: bool = False) -> int:
             seen_w.add(id(obj))
             if preserve_cuda_tensors and any(_has_cuda_tensor(r, set()) for r in gc.get_referents(obj)):
                 return
+            if pinned_cuda_tensors is not None:
+                for r in gc.get_referents(obj):
+                    _collect_cuda_tensors(r, pinned_cuda_tensors, set())
             try:
                 obj.cache_clear()
                 cleared += 1
@@ -282,6 +370,19 @@ def clear_activation_rounding_tables() -> None:
     tables = getattr(act_mod, "_silu_rounding_tables", None)
     if isinstance(tables, dict):
         tables.clear()
+
+
+def stash_before_swap(
+    scheduler: Any,
+    epoch: str,
+    invalidate_archive: bool = False,
+) -> bytes:
+    """Capture baseline model signature and stash active CUDA graphs into the 1-slot buffer."""
+    sig = scheduler.capture_model_signature()
+    if invalidate_archive:
+        scheduler.invalidate_cuda_graph_archive()
+    scheduler.stash_cuda_graphs(epoch, sig)
+    return sig
 
 
 def teardown_before_swap(

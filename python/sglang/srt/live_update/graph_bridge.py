@@ -174,7 +174,7 @@ def _map(adapter, plan, old, new, builds, entries):
 
 def prepare(adapter, plan, old, new, builds):
     """Refusal before mutation is a vote for A2's ordinary all-rank capture."""
-    if plan.rerun != (Stage.GRAPHS,) or plan.reset_slots or plan.reenter_event_loop:
+    if plan.rerun != (Stage.GRAPHS,) or plan.reset_slots:
         return None
     runner = adapter.runner
     ids = serving_ids(runner)

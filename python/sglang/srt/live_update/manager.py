@@ -237,7 +237,13 @@ class RankUpdater:
                 raise RuntimeError(f"Missing live module: {path}")
             if b := triton.get(path):
                 self.adapters[b.family].verify_baseline(module, old[path], b.symbols)
-            tx.swaps.append((path, swap.apply(module, old[path], files[path])))
+            if tx.plan.requires_graph_mapping:
+                if not tx.graph_edit:
+                    raise RuntimeError("Missing verified graph edit")
+                report = swap.apply(module, old[path], files[path], verified_path=path)
+            else:
+                report = swap.apply(module, old[path], files[path])
+            tx.swaps.append((path, report))
         for family in sorted(families):
             adapter = self.adapters[family]
             mine = [b for b in builds if b.family == family]
@@ -648,7 +654,23 @@ class LiveUpdateManager:
         if checked.plan != old.plan or (old.kernel_builds and checked.loaded_kernels != old.loaded_kernels):
             raise _Failure("stale_prepare", "Stage or kernel inventory changed")
 
-    def _run_live(self, change, votes, end):
+    def _graph_vote(self, change, votes, end):
+        u = change.prepared
+        if change.restart or change.undo_id or u.plan.level != Level.MODEL_FORWARD:
+            return ""
+        if all(r.graph_action == "ready" for r in votes):
+            decisions = self._step(
+                change, RankStep.GRAPH_PLAN, end, plan=u.plan, old_files=change.old,
+                files=change.new, kernel_builds=u.kernel_builds,
+            )
+            actions = {r.graph_action for r in decisions}
+            if actions <= {"patch", "reinstantiate"}:
+                return "reinstantiate" if "reinstantiate" in actions else "patch"
+        if u.plan.requires_graph_mapping:
+            raise _Failure("reject", "No verified graph mapping on every rank. Use warm restart.")
+        return ""
+
+    def _run_live(self, change, votes, end, graph_action):
         u = change.prepared
         graph = u.plan.level == Level.MODEL_FORWARD
         payload = dict(
@@ -663,12 +685,8 @@ class LiveUpdateManager:
                 payload["stash_epoch"] = change.stash
                 action = "restore"
         elif graph:
-            if all(r.graph_action == "ready" for r in votes):
-                decisions = self._step(change, RankStep.GRAPH_PLAN, end, **payload)
-                actions = {r.graph_action for r in decisions}
-                if actions <= {"patch", "reinstantiate"}:
-                    action = "reinstantiate" if "reinstantiate" in actions else "patch"
-                    step, payload = RankStep.GRAPH_APPLY, {}
+            if graph_action:
+                action, step, payload = graph_action, RankStep.GRAPH_APPLY, {}
             if action == "recapture" and all(r.can_stash_graphs for r in votes):
                 change.stash = payload["stash_epoch"] = u.tx_id
         results = self._step(change, step, end, **payload)
@@ -749,6 +767,7 @@ class LiveUpdateManager:
         try:
             votes = self._step(change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=change.undo_id)
             self._recheck(change, votes)
+            graph_action = self._graph_vote(change, votes, end)
             _remaining(end)
             self._publish(change.new, self.digest, u.candidate_digest)
         except SourceRollbackFailedError as exc:
@@ -768,7 +787,7 @@ class LiveUpdateManager:
                 self._finalize(change, end)
                 action = "noop"
             else:
-                action = self._run_live(change, votes, end)
+                action = self._run_live(change, votes, end, graph_action)
         except Exception as exc:  # noqa: BLE001 - restore the last verified tree
             self._recover(change, exc, end)
         self._record(change)

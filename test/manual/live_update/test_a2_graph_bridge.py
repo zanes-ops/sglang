@@ -31,9 +31,11 @@ def test_gpu_commit_and_undo(tmp_path, monkeypatch, region):
         y = x.neg()
         return y
 """
-    target = original.replace("return y", "y.add_(3)\n        return y")
     if region:
-        target = original.replace("x.neg()", "x.tanh()\n        y.neg_()")
+        target = original.replace("x.neg()", "x.tanh()")
+    else:
+        original = original.replace("x.neg()", "x.clone()")
+        target = original.replace("return y", "y.add_(3)\n        return y")
     tree = SourceTree(str(tmp_path))
     tree.write({MODEL: original, SAMPLER: SAMPLE})
     group = Group(tree)
@@ -67,6 +69,7 @@ def test_gpu_commit_and_undo(tmp_path, monkeypatch, region):
                 result.graph_action,
                 result.error_code,
                 result.message,
+                result.plan and result.plan.refused,
                 result.seconds,
             )
             assert result.success and result.graph_action == (
@@ -74,7 +77,7 @@ def test_gpu_commit_and_undo(tmp_path, monkeypatch, region):
             )
             for graph, out, fn in graphs:
                 graph.replay()
-                expected = -2 * x.tanh() if region else 2 * (3 - x)
+                expected = 2 * x.tanh() if region else 2 * (3 + x)
                 assert torch.equal(out, expected) and torch.equal(out, 2 * fn(x))
             inverse = mgr.rollback()
             print("UNDO", inverse.success, inverse.graph_action, inverse.message)
@@ -85,7 +88,7 @@ def test_gpu_commit_and_undo(tmp_path, monkeypatch, region):
             )
             for graph, out, fn in graphs:
                 graph.replay()
-                assert torch.equal(out, -2 * x) and torch.equal(out, 2 * fn(x))
+                assert torch.equal(out, -2 * x if region else 2 * x) and torch.equal(out, 2 * fn(x))
         assert not group.restarts and all(r.captures == 0 and r.flushes == 4 for r in group.ranks)
     finally:
         for g, _, _ in graphs:

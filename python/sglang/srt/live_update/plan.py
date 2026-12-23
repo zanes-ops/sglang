@@ -21,7 +21,7 @@ from sglang.srt.live_update.contracts import (
 )
 from sglang.srt.live_update.dependencies import INIT, Dependencies, producer
 from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
-from sglang.srt.live_update.differ import diff_source
+from sglang.srt.live_update.differ import diff_source, graph_output_diff
 from sglang.srt.live_update.edit_guard import CONSTRUCTORS
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
@@ -107,6 +107,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     live_eligible: bool = False
     fallback_level: Level | None = None
     reset_slots: tuple[str, ...] = ()
+    requires_graph_mapping: bool = False
 
 
 class Obligations(msgspec.Struct):
@@ -379,6 +380,7 @@ class _Planner:
         self.functions = []
         self.families = set()
         self.slots = set()
+        self.requires_graph_mapping = False
         self.resolved = {}
         for role, rank, error in evidence.errors:
             self.reject("LU_PROVENANCE_GAP", level=_GAP_LEVEL[role], detail=f"{role.value}[{rank}] {error}")
@@ -447,6 +449,12 @@ class _Planner:
             self.reject("LU_RESTART_REQUIRED", path)
             return
         diff = diff_source(change.old, change.new) if path.endswith(".py") else None
+        if diff and diff.refused:
+            checked = graph_output_diff(path, change.old, change.new, diff)
+            if checked is not diff:
+                self.requires_graph_mapping = True
+                self.ob.require(Level.MODEL_FORWARD)
+                diff = checked
         if diff and not (diff.symbols or diff.issues or diff.imports or path.startswith("srt/entrypoints/")):
             return
         self.ob.invalidate_graph_archive = True
@@ -581,6 +589,7 @@ class _Planner:
         return Plan(
             level=ob.level,
             reset_slots=tuple(sorted(self.slots)),
+            requires_graph_mapping=self.requires_graph_mapping,
             rerun=rerun,
             functions=tuple(self.functions),
             kernel_paths=tuple(sorted({p for p, _ in self.families})),

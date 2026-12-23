@@ -1615,3 +1615,60 @@ def test_library_retirement_requires_all_graphs_and_no_inverse(monkeypatch):
     cuda.retire_libraries(step, ())
     assert released == [2] and runtime.extra_loads == 1
     assert set(runtime.resident) == {("example", "1"), ("example", "3")}
+
+
+@pytest.mark.parametrize("target", ["x.neg()", "x.tanh()"])
+def test_unproven_tensor_ownership_still_restarts(tmp_path, monkeypatch, target):
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+    body = "class Model:\n    def forward(self, x):\n        y = x.neg()\n        return y\n"
+    stmt = "y.add_(3)" if target == "x.neg()" else "y.neg_()"
+    candidate = body.replace("x.neg()", target).replace("return y", stmt + "\n        return y")
+    tree = SourceTree(str(tmp_path))
+    tree.write({MODEL: body, SAMPLER: SAMPLE})
+    mgr = LiveUpdateManager(tree, Group(tree), **FLAGS)
+    result = mgr.prepare({MODEL: candidate}, tree.digest())
+    assert any("LU_PERSISTENT_EFFECT" in r for r in result.plan.refused)
+    assert not result.success and tree.read(MODEL) == body
+
+
+def test_post_logits_needs_every_graph_vote_before_publication(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from sglang.srt.live_update import differ, graph_bridge
+    from sglang.srt.live_update.cuda_graph import forward
+
+    path = forward.LOGITS_PATH
+    old = (Path(forward.__file__).parents[3] / path).read_text()
+    producer = "                logits = self._get_logits(pruned_states, lm_head, logits_metadata)"
+    assert old.count(producer) == 1
+    new = old.replace(producer, producer + "\n                logits.mul_(-1.0)")
+    diff = differ.diff_source(old, new)
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "0")
+    assert differ.graph_output_diff(path, old, new, diff) is diff
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+    assert differ.graph_output_diff(MODEL, old, new, diff) is diff
+    assert differ.graph_output_diff(path, old, new, diff).changed == ("LogitsProcessor.forward",)
+    for bad in (
+        new.replace("logits.mul_(-1.0)", "self.pool.clear()"),
+        new + "\nother_global = 1\n",
+        new.replace("logits.mul_(-1.0)", "logits.mul_(self.scale)"),
+    ):
+        rejected = differ.diff_source(old, bad)
+        assert differ.graph_output_diff(path, old, bad, rejected) is rejected
+
+    tree = SourceTree(str(tmp_path))
+    tree.write({MODEL: OLD, SAMPLER: SAMPLE, path: old})
+    group = Group(tree)
+    for rank in group.ranks:
+        rank.record = msgspec.structs.replace(
+            rank.record, loaded_files=(path,), functions={forward.FORWARD: {Stage.GRAPHS: ()}}
+        )
+        rank.graph_reuse_enabled = lambda: True
+    monkeypatch.setattr(graph_bridge, "prepare", lambda *args: None)
+    mgr = LiveUpdateManager(tree, group, **FLAGS)
+    initial = tree.digest()
+    result = mgr.commit(initial, files={path: new})
+    assert result.error_code == "reject" and result.plan.requires_graph_mapping
+    assert group.steps[-2:] == [RankStep.GRAPH_PLAN, RankStep.ABORT]
+    assert not group.restarts and not any(rank.closed for rank in group.ranks)
+    assert tree.digest() == initial and tree.read(path) == old

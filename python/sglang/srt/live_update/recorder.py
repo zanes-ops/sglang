@@ -310,7 +310,8 @@ class _RecorderState:
         self.weight_manifest_version = _launch_setting("SGLANG_LIVE_UPDATE_WEIGHT_GEN") or ""
         self.rank = self.epoch = 0
         self.role = self.tool_id = None
-        self.active = set()
+        # A scope owns its pending work. Only its stage evidence may be shared.
+        self.active = {}
         self.completed = set()
         self.functions = {}
         self.registered = set()
@@ -472,6 +473,12 @@ class _RecorderState:
                 ref = self.key(fn.__code__)
                 if ref:
                     (self.registered if name.startswith("APIRouter") else self.code_as_data).add(ref)
+        if not code.co_filename.startswith(self.root):
+            return
+        stack = _SCOPES.get()
+        seen = self.active.get(stack[-1]) if stack else None
+        if seen is not None and seen.get(id(code)) is code:
+            return
         key = self.key(code)
         if not key:
             return
@@ -487,6 +494,8 @@ class _RecorderState:
                 sys.monitoring.set_local_events(self.tool_id, code, 0)
                 return
             self.record(key, self.stages())
+            if seen is not None:
+                seen[id(code)] = code
 
     def monitor(self, enable):
         mon = sys.monitoring
@@ -652,8 +661,10 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
             if not state.startup:
                 state.monitor(True)
             state.watch_raw_threads(True)
+        stack = _SCOPES.get()
         token = _SCOPES.set((*state.scopes(), scope))
-        state.active.add(scope)
+        parent = stack[-1] if stack else None
+        state.active[scope] = state.active.get(parent, {}) if parent and parent.stage is stage else {}
     complete = False
     try:
         yield
@@ -661,7 +672,7 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
     finally:
         _SCOPES.reset(token)
         with state.lock:
-            state.active.remove(scope)
+            del state.active[scope]
             state.gap |= not complete or scope.escaped()
             scope.pending.clear()
             if complete:

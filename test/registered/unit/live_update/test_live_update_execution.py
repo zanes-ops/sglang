@@ -1835,3 +1835,98 @@ def test_rejected_recapture_never_serves_a_partial_restore(engine, monkeypatch, 
         assert RankStep.RECOVERY_VOTE not in group.steps
     if fault != "finalize":
         assert RankStep.FINALIZE not in group.steps
+
+
+
+@pytest.mark.parametrize(
+    "limit, latency, reject, outcome",
+    [
+        (None, 261.64, False, ""),
+        (None, 261.64, True, "recovered_via_fast_undo"),
+        (120, 118, True, "recovered_via_fast_undo"),
+        (120, 261.64, False, "recovered_via_warm_restart"),
+        (120, 261.64, True, "recovered_via_warm_restart"),
+    ],
+)
+def test_update_deadline_does_not_consume_recovery_time(
+    engine, monkeypatch, limit, latency, reject, outcome
+):
+    from sglang.srt.live_update import manager
+
+    tree, group, mgr = engine
+    base = tree.digest()
+    if reject:
+        _reject_verified(monkeypatch, group.ranks[1])
+    clock = [0.0]
+    monkeypatch.setattr(manager, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    send = group.run_rank_step
+
+    def timed(step, deadline_s, **kwargs):
+        result = send(step=step, deadline_s=deadline_s, **kwargs)
+        cost = {RankStep.REBUILD_AND_VERIFY: latency, RankStep.FAST_UNDO: 3.23}.get(step, 0)
+        clock[0] += min(cost, deadline_s)
+        if cost > deadline_s:
+            raise TimeoutError("late rank reply")
+        return result
+
+    monkeypatch.setattr(group, "run_rank_step", timed)
+    prepared = mgr.prepare({MODEL: OLD.replace("+1", "+9")}, base)
+    kwargs = {} if limit is None else {"deadline_s": limit}
+    result = mgr.commit(base, tx_id=prepared.tx_id, **kwargs)
+    assert result.success == (not outcome)
+    assert result.error_code == outcome and result.status.ready
+    assert (tree.digest() == base) == bool(outcome)
+    if group.restarts:
+        assert outcome == "recovered_via_warm_restart"
+        assert group.restarts[0]["reload_weights"] and group.restarts[0]["deadline_s"] > 1000
+    if latency == 118:
+        assert clock[0] > limit and not group.restarts
+
+
+def test_quiesce_timeout_has_a_separate_abort_budget(engine, monkeypatch):
+    from sglang.srt.live_update import manager
+
+    tree, group, mgr = engine
+    base = tree.digest()
+    clock = [0.0]
+    monkeypatch.setattr(manager, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    send = group.run_rank_step
+
+    def slow(step, deadline_s, **kwargs):
+        result = send(step=step, deadline_s=deadline_s, **kwargs)
+        if step == RankStep.QUIESCE:
+            clock[0] += deadline_s
+            raise TimeoutError("quiesce timed out")
+        assert step == RankStep.ABORT and deadline_s > 0
+        return result
+
+    monkeypatch.setattr(group, "run_rank_step", slow)
+    result = mgr.commit(base, files={MODEL: OLD.replace("+1", "+9")}, deadline_s=1)
+    assert not result.success and result.status.ready and tree.digest() == base
+    assert all(not r.closed for r in group.ranks) and not group.restarts
+
+
+def test_http_auto_deadline_and_explicit_restart_bound(engine, monkeypatch):
+    from sglang.srt.live_update import manager
+
+    tree, group, mgr = engine
+    assert parse_live_update_http_json(b'{"phase":"commit"}').deadline_s is None
+    assert parse_live_update_http_json(b'{"phase":"commit","deadline_s":120}').deadline_s == 120
+    for bad in (True, False, -1, 0, float("inf"), float("nan")):
+        assert mgr.restart(deadline_s=bad).error_code == "bad_request"
+    clock = [0.0]
+    monkeypatch.setattr(manager, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def timeout(**kw):
+        budgets.append(kw["deadline_s"])
+        clock[0] += kw["deadline_s"]
+        raise TimeoutError("restart exhausted")
+
+    monkeypatch.setattr(group, "warm_restart", timeout)
+    result = mgr.restart(deadline_s=5)
+    assert budgets[0] == 5 and budgets[1] > 1000
+    assert result.error_code == "unhealthy" and not mgr.status().ready
+    assert mgr.prepare({MODEL: OLD}, tree.digest()).error_code == "unhealthy"
+    monkeypatch.setattr(group, "warm_restart", lambda **kw: budgets.append(kw["deadline_s"]))
+    assert mgr.restart().success and mgr.status().ready and budgets[-1] > 1000

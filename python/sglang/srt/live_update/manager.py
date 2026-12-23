@@ -491,6 +491,12 @@ class _Failure(RuntimeError):
         self.code, self.corrupt = code, corrupt
 
 
+# Seconds from request start. Recovery starts a new, bounded clock.
+_DEFAULT_S = 120.0
+_CAPTURE_S = 900.0
+_RESTART_S = 1800.0
+
+
 def _remaining(end):
     seconds = end - time.monotonic()
     if seconds <= 0:
@@ -774,9 +780,9 @@ class LiveUpdateManager:
         self.state, self.error = EngineState.UNHEALTHY, str(exc)
         raise _Failure("unhealthy", self.error) from exc
 
-    def _abort(self, change, end):
+    def _abort(self, change):
         try:
-            self._step(change, RankStep.ABORT, end)
+            self._step(change, RankStep.ABORT, time.monotonic() + _DEFAULT_S)
         except Exception as exc:  # noqa: BLE001 - no quorum
             self._unhealthy(exc)
 
@@ -795,14 +801,16 @@ class LiveUpdateManager:
         self.pending = self.previous = None
         return True
 
-    def _recover(self, change, exc, end):
+    def _recover(self, change, exc):
         """Revert disk first. Reuse IPC weights only after affirmative integrity checks."""
+        end = time.monotonic() + _RESTART_S
         try:
             self._publish(change.old, change.prepared.candidate_digest, self.digest)
             if change.restart and getattr(exc, "preflight_only", False):
-                self._abort(change, end)
+                self._abort(change)
             elif (
-                change.restart
+                isinstance(exc, TimeoutError)
+                or change.restart
                 or change.undo_id
                 or change.finalizing
                 or getattr(exc, "corrupt", False)
@@ -815,7 +823,7 @@ class LiveUpdateManager:
                     and exc.code == "swap_failed"
                 ):
                     try:
-                        restored = self._restore_rejected(change, end)
+                        restored = self._restore_rejected(change, min(end, time.monotonic() + _DEFAULT_S))
                     except Exception as recovery:
                         reload = True  # A partial restore cannot certify shared weights.
                         exc = RuntimeError(f"{exc} (fast undo failed: {recovery})")
@@ -825,7 +833,7 @@ class LiveUpdateManager:
                 self._restart(self.digest, self.weight, self.forward, reload, end)
                 raise _Failure("recovered_via_warm_restart", str(exc))
             else:
-                self._abort(change, end)
+                self._abort(change)
         except _Failure:
             raise
         except Exception as recovery:  # noqa: BLE001 - recovery failed
@@ -850,7 +858,7 @@ class LiveUpdateManager:
         except SourceRollbackFailedError as exc:
             self._unhealthy(exc)
         except Exception as exc:
-            self._abort(change, end)
+            self._abort(change)
             if change.undo_id and isinstance(exc, _Failure) and exc.code == "swap_failed":
                 self._unhealthy(exc)
             raise
@@ -866,7 +874,7 @@ class LiveUpdateManager:
             else:
                 action = self._run_live(change, votes, end, graph_action)
         except Exception as exc:  # noqa: BLE001 - restore the last verified tree
-            self._recover(change, exc, end)
+            self._recover(change, exc)
         self._record(change)
         return action
 
@@ -969,7 +977,8 @@ class LiveUpdateManager:
             }
         }
 
-    def _run(self, phase, base, target, tx_id, files, fallback, epoch, force, end):
+    def _run(self, phase, base, target, tx_id, files, fallback, epoch, force, start, deadline_s):
+        end = start + (deadline_s or (_RESTART_S if phase == Phase.RESTART else _DEFAULT_S))
         if self.tree.active_digest() != self.digest or base and base != self.digest:
             raise _Failure("stale_base_digest")
         if self.is_unhealthy:
@@ -992,9 +1001,14 @@ class LiveUpdateManager:
             if not decision.allowed:
                 raise _Failure(decision.action, self.current.plan.level.value)
             change.restart = phase == Phase.RESTART or decision.action == "restart"
-            if not change.restart and not tx_id:
-                self._compile(change, end)
-                self.current = change.prepared
+        if deadline_s is None:
+            if change.restart:
+                end = start + _RESTART_S
+            elif self.current.plan.level == Level.MODEL_FORWARD:
+                end = start + _CAPTURE_S
+        if not (change.restart or change.undo_id or tx_id):
+            self._compile(change, end)
+            self.current = change.prepared
         _remaining(end)
         if phase == Phase.PREPARE:
             self.pending = change
@@ -1007,7 +1021,9 @@ class LiveUpdateManager:
     ):
         if type(allow_fallback) is not bool or type(force_reload_weights) is not bool:
             raise _Failure("bad_request", "Expected strict boolean flags")
-        if not math.isfinite(deadline_s) or deadline_s <= 0:
+        if deadline_s is not None and (
+            type(deadline_s) not in (float, int) or not math.isfinite(deadline_s) or deadline_s <= 0
+        ):
             raise _Failure("bad_request", "Invalid deadline")
         if tx_id and (files is not None or phase not in (Phase.COMMIT, Phase.ROLLBACK)):
             raise _Failure("bad_request", "Unexpected transaction payload")
@@ -1028,7 +1044,7 @@ class LiveUpdateManager:
         target_digest="",
         tx_id="",
         files=None,
-        deadline_s=120.0,
+        deadline_s=None,
         force_reload_weights=False,
         allow_fallback=False,
         capability_epoch="",
@@ -1064,7 +1080,8 @@ class LiveUpdateManager:
                 allow_fallback,
                 capability_epoch,
                 force_reload_weights,
-                start + deadline_s,
+                start,
+                deadline_s,
             )
         except _Failure as exc:
             code, message = exc.code, str(exc)
@@ -1104,19 +1121,19 @@ class LiveUpdateManager:
             Phase.CHECK, files=files, deadline_s=deadline_s, capability_epoch=capability_epoch
         )
 
-    def prepare(self, files, base_digest, deadline_s=120.0, **kwargs):
+    def prepare(self, files, base_digest, deadline_s=None, **kwargs):
         return self.execute(Phase.PREPARE, base_digest, files=files, deadline_s=deadline_s, **kwargs)
 
-    def commit(self, base_digest, tx_id="", files=None, deadline_s=120.0, **kwargs):
+    def commit(self, base_digest, tx_id="", files=None, deadline_s=None, **kwargs):
         return self.execute(
             Phase.COMMIT, base_digest, tx_id=tx_id, files=files, deadline_s=deadline_s, **kwargs
         )
 
-    def rollback(self, tx_id="", base_digest="", deadline_s=120.0):
+    def rollback(self, tx_id="", base_digest="", deadline_s=None):
         return self.execute(Phase.ROLLBACK, base_digest, tx_id=tx_id, deadline_s=deadline_s)
 
     def restart(
-        self, base_digest="", target_digest="", files=None, deadline_s=120.0, force_reload_weights=False
+        self, base_digest="", target_digest="", files=None, deadline_s=None, force_reload_weights=False
     ):
         return self.execute(
             Phase.RESTART,

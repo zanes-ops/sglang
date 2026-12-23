@@ -2761,7 +2761,8 @@ class LiveUpdateReqInput(BaseReq, kw_only=True):
     capability_epoch: str = ""
     # Relative path under the sglang package -> UTF-8 file text, or None to delete.
     files: dict[str, str | None] | None = None
-    deadline_s: float = 120.0
+    # Omitted selects the plan's default. Recovery has a separate safety deadline.
+    deadline_s: float | None = None
     force_reload_weights: bool = False
     allow_fallback: bool = False
 

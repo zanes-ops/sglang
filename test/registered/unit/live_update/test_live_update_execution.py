@@ -1672,3 +1672,85 @@ def test_post_logits_needs_every_graph_vote_before_publication(tmp_path, monkeyp
     assert group.steps[-2:] == [RankStep.GRAPH_PLAN, RankStep.ABORT]
     assert not group.restarts and not any(rank.closed for rank in group.ranks)
     assert tree.digest() == initial and tree.read(path) == old
+
+
+
+
+def _replace_workers(group, tree, monkeypatch):
+    """A restarted worker has new evidence and no in-process undo journal."""
+    def spawn(**payload):
+        group.restarts.append(payload)
+        group.ranks = [Rank(tree, i) for i in range(2)]
+        for rank in group.ranks:
+            rank.updater._generation = len(group.restarts)
+            rank.record = msgspec.structs.replace(
+                rank.record, generation=len(group.restarts)
+            )
+
+    monkeypatch.setattr(group, "warm_restart", spawn)
+    monkeypatch.setattr(
+        group,
+        "expected_processes",
+        lambda: [
+            (ProcessRole.RANK, i, 100 + i, len(group.restarts)) for i in range(2)
+        ],
+    )
+
+
+@pytest.mark.parametrize("reload", [False, True])
+def test_restarted_inverse_rebuilds_unmanaged_state(tmp_path, monkeypatch, reload):
+    tree, group, mgr = _lazy_setup(tmp_path, 0)
+    _replace_workers(group, tree, monkeypatch)
+    before = tree.digest()
+    files = {SAMPLER: _LAZY.replace("_via(2)", "_via(3)")}
+    result = mgr.restart(before, files=files, force_reload_weights=reload)
+    assert result.success and result.plan.reset_slots == (_SLOT,)
+    assert group.ranks[0].modules[SAMPLER].Sampler().forward(7) == 21
+    group.steps.clear()
+    undo = mgr.rollback(base_digest=result.tree_digest)
+    assert undo.success and undo.tree_digest == before and undo.graph_action == "restart"
+    assert [r["reload_weights"] for r in group.restarts] == [reload, reload]
+    assert all(r.modules[SAMPLER].Sampler().forward(7) == 14 for r in group.ranks)
+    assert group.steps == [RankStep.QUIESCE]
+    assert mgr.status().updates == mgr.status().rollback_depth == 0
+
+
+def test_forced_restart_of_live_edit_has_no_rank_journal(engine, monkeypatch):
+    tree, group, mgr = engine
+    _replace_workers(group, tree, monkeypatch)
+    base = tree.digest()
+    assert mgr.commit(base, files={MODEL: OLD.replace("+1", "+3")}).success
+    prior = tree.digest()
+    assert mgr.restart(prior, files={MODEL: OLD.replace("+1", "+5")}).success
+    assert mgr.rollback().success and tree.digest() == prior
+    assert all(r.modules[MODEL].Model().forward(7) == 10 for r in group.ranks)
+
+
+@pytest.mark.parametrize("reason", ["parent", "weight", "source", "evidence"])
+def test_restart_undo_rechecks_fresh_limits(engine, monkeypatch, reason):
+    tree, group, mgr = engine
+    _replace_workers(group, tree, monkeypatch)
+    assert mgr.restart(tree.digest(), files={MODEL: OLD.replace("+1", "+5")}).success
+    current = tree.digest()
+    if reason == "parent":
+        parent = StageRecord(
+            role=ProcessRole.HTTP, rank=0, pid=99, coverage_complete=True,
+            registered=(MODEL + "::Model.forward",),
+        )
+        roster = group.expected_processes()
+        monkeypatch.setattr(
+            group, "expected_processes", lambda: roster + [(ProcessRole.HTTP, 0, 99, 0)]
+        )
+        monkeypatch.setattr(group, "collect_observers", lambda **kw: [parent], raising=False)
+    elif reason == "weight":
+        group.ranks[1].record.functions[MODEL + "::Model.forward"][Stage.WEIGHTS] = ()
+    elif reason == "source":
+        mgr.previous[0].old[MODEL] = OLD.replace("+1", "+8")
+    else:
+        group.ranks[1].record = msgspec.structs.replace(
+            group.ranks[1].record, coverage_complete=False
+        )
+    reply = mgr.rollback()
+    assert reply.error_code == ("refresh" if reason == "evidence" else "stale_history")
+    assert tree.digest() == current and len(group.restarts) == 1
+    assert mgr.status().rollback_depth == 1 and all(not r.closed for r in group.ranks)

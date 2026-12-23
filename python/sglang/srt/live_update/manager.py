@@ -644,13 +644,30 @@ class LiveUpdateManager:
             raise _Failure("refresh", "Invalid quiesced evidence")
         records = [r for r in change.records if not r.is_rank] + self._records(fresh)
         old = change.prepared
-        if change.undo_id:
+        if change.undo_id and not change.restart:
             if not undo_covered(old.plan, change.old, change.impact, records, change.roster):
                 raise _Failure("stale_history", "Undo no longer covers observed dependencies")
             return
         checked = self._preview(
-            change.new, change.roster, records, change.epoch, change.force, change.impact
+            change.new,
+            change.roster,
+            records,
+            change.epoch,
+            change.force,
+            None if change.undo_id else change.impact,
         ).prepared
+        if change.undo_id:
+            # A restart discarded the workers' undo journals. Replan the inverse
+            # against the new roster, within the original restart's authority.
+            if (
+                checked.candidate_digest != old.candidate_digest
+                or checked.weight_digest != old.weight_digest
+                or checked.forward_digest != old.forward_digest
+                or not evaluate_apply_policy(checked.plan, allow_fallback=True).allowed
+                or (checked.plan.reload_weights and not old.plan.reload_weights)
+            ):
+                raise _Failure("stale_history", "Restart no longer covers the inverse")
+            return
         if checked.plan != old.plan or (old.kernel_builds and checked.loaded_kernels != old.loaded_kernels):
             raise _Failure("stale_prepare", "Stage or kernel inventory changed")
 
@@ -773,7 +790,13 @@ class LiveUpdateManager:
         u = change.prepared
         self.state = EngineState.UPDATING
         try:
-            votes = self._step(change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=change.undo_id)
+            votes = self._step(
+                change,
+                RankStep.QUIESCE,
+                end,
+                plan=u.plan,
+                stash_epoch="" if change.restart else change.undo_id,
+            )
             self._recheck(change, votes)
             graph_action = self._graph_vote(change, votes, end)
             _remaining(end)

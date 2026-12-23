@@ -7,6 +7,7 @@ import warnings
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.plugins import load_plugins
+from sglang.srt.runtime_context import live_update_enabled_of
 from sglang.srt.server_args import prepare_server_args
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
@@ -26,7 +27,7 @@ def run_server(server_args, *, launch_argv=None):
     server_args.resolve_once()
     cfg = resolving_view(server_args)
 
-    if cfg.enable_live_update:
+    if live_update_enabled_of(cfg):
         from sglang.srt.live_update.bootstrap import launch_from_copy
 
         if launch_argv is None:

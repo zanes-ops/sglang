@@ -42,6 +42,7 @@ from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     describe_kv_events_publisher,
     get_platform,
+    live_update_enabled_of,
     num_dp_ranks_of,
 )
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
@@ -83,8 +84,10 @@ def check_watermark_server_args(server_args: Any) -> None:
         )
     if cfg.dllm_algorithm is not None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("--enable-watermark is not supported with PD disaggregation")
+    if cfg.disaggregation_mode in ("prefill", "decode") and cfg.pp_size > 1:
+        raise ValueError(
+            "--enable-watermark with PD disaggregation requires --pp-size 1"
+        )
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -173,7 +176,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
-    "enable_live_update",
+    # Rust-server generation bypasses the TokenizerManager that records.
+    "speculative_token_map_record",
 )
 
 
@@ -329,72 +333,68 @@ def validate_training_free_loop(server_args: Any) -> None:
 def validate_live_update(server_args: Any) -> None:
     """Refuse --enable-live-update on configurations outside its first-version scope."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_live_update:
+    if not live_update_enabled_of(cfg):
         return
 
-    unsupported: List[str] = []
-    if sys.version_info < (3, 12):
-        unsupported.append(
-            "Python older than 3.12 (the stage recorder needs sys.monitoring)"
-        )
-    if not cfg.admin_api_key:
-        unsupported.append("missing --admin-api-key")
     platform = get_platform()
-    if not platform.is_cuda or platform.is_hip:
-        unsupported.append("non-NVIDIA-CUDA platform")
-    if cfg.device is not None and not re.fullmatch(r"cuda(?::\d+)?", str(cfg.device)):
-        unsupported.append(f"non-CUDA device (--device {cfg.device})")
-    if cfg.encoder_only:
-        unsupported.append("encoder-only server (--encoder-only)")
+    errors = []
+    if sys.version_info < (3, 12):
+        errors.append("Python < 3.12")
+    if not cfg.admin_api_key:
+        errors.append("missing --admin-api-key")
+    if (
+        not platform.is_cuda
+        or platform.is_hip
+        or not re.fullmatch(r"cuda(?::\d+)?", cfg.device or "cuda")
+    ):
+        errors.append("non-NVIDIA CUDA device")
+    if envs.SGLANG_RUST_SERVER.get():
+        errors.append("SGLANG_RUST_SERVER")
+    if cfg.weight_cache_mode == "client":
+        errors.append("--weight-cache-mode client")
+    if (
+        cfg.cuda_graph_persistence is not None
+        or cfg.cuda_graph_persistence_config is not None
+    ):
+        errors.append("persistent CUDA graph archives")
+    if cfg.disaggregation_mode != "null" or attn_dp_enabled_of(cfg):
+        errors.append("disaggregation or attention DP")
+    if cfg.startup_weight_load_mode == "overlap":
+        errors.append("overlapping weight load")
     if "unlimited_ocr_v2" in (
         cfg.attention_backend,
         cfg.prefill_attention_backend,
         cfg.decode_attention_backend,
     ):
-        unsupported.append("Unlimited-OCR v2 attention backend")
-    if cfg.nnodes > 1:
-        unsupported.append(f"multi-node launches (--nnodes {cfg.nnodes})")
-    if cfg.pp_size > 1:
-        unsupported.append(f"pipeline parallelism (--pp-size {cfg.pp_size})")
-    if cfg.dp_size > 1 or attn_dp_enabled_of(cfg):
-        unsupported.append("data parallelism (--dp-size or attention DP)")
-    if cfg.dcp_size > 1:
-        unsupported.append(f"decode context parallelism (--dcp-size {cfg.dcp_size})")
-    if cfg.disaggregation_mode != "null":
-        unsupported.append("PD disaggregation (--disaggregation-mode)")
-    if cfg.speculative_algorithm is not None:
-        unsupported.append("speculative decoding (--speculative-algorithm)")
-    if cfg.enable_lora or cfg.lora_paths:
-        unsupported.append("LoRA (--enable-lora or --lora-paths)")
-    if cfg.enable_hierarchical_cache:
-        unsupported.append("hierarchical KV cache (--enable-hierarchical-cache)")
-    if cfg.enable_unified_memory:
-        unsupported.append("unified memory (--enable-unified-memory)")
-    if cfg.enable_eplb:
-        unsupported.append("EPLB (--enable-eplb)")
-    if cfg.elastic_ep_backend is not None:
-        unsupported.append("elastic EP (--elastic-ep-backend)")
-    if cfg.enable_nvidia_megakernel or cfg.enable_amd_monokernel:
-        unsupported.append("megakernel / monokernel plugins")
-    if cfg.enable_torch_compile:
-        unsupported.append("torch.compile (--enable-torch-compile)")
-    if cfg.startup_weight_load_mode == "overlap":
-        unsupported.append(
-            "overlap startup weight load (--startup-weight-load-mode overlap)"
-        )
-    if cfg.tokenizer_worker_num > 1 or cfg.detokenizer_worker_num > 1:
-        unsupported.append("multiple tokenizer or detokenizer workers")
-    if cfg.use_ray:
-        unsupported.append("Ray backend (--use-ray)")
-    if cfg.grpc_mode:
-        unsupported.append("gRPC mode (--grpc-mode)")
-
-    if unsupported:
-        raise ValueError(
-            "--enable-live-update does not support: "
-            + ", ".join(unsupported)
-            + ". Remove these options or drop --enable-live-update."
-        )
+        errors.append("Unlimited-OCR v2")
+    single = (
+        "nnodes",
+        "pp_size",
+        "dp_size",
+        "dcp_size",
+        "tokenizer_worker_num",
+        "detokenizer_worker_num",
+    )
+    excluded = (
+        "encoder_only",
+        "skip_tokenizer_init",
+        "speculative_algorithm",
+        "enable_lora",
+        "lora_paths",
+        "enable_hierarchical_cache",
+        "enable_unified_memory",
+        "enable_eplb",
+        "elastic_ep_backend",
+        "enable_nvidia_megakernel",
+        "enable_amd_monokernel",
+        "enable_torch_compile",
+        "use_ray",
+        "grpc_mode",
+    )
+    errors.extend("--" + k.replace("_", "-") for k in single if getattr(cfg, k) > 1)
+    errors.extend("--" + k.replace("_", "-") for k in excluded if getattr(cfg, k))
+    if errors:
+        raise ValueError("--enable-live-update does not support " + ", ".join(errors))
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
@@ -607,6 +607,7 @@ def check_server_args(server_args: Any):
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
+    assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
@@ -627,8 +628,11 @@ def check_server_args(server_args: Any):
             "lpm",
             "shortest-prefill-first",
             "uniboost",
+            "dfs-weight",
+            "random",
+            "routing-key",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first', 'uniboost', 'dfs-weight', 'random' or 'routing-key'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_uniboost_gamma_ada:
@@ -693,8 +697,7 @@ def check_server_args(server_args: Any):
 
         if check_mooncake_custom_mem_pool_enabled()[0]:
             raise ValueError(
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported on --device xpu; "
-                "unset it."
+                "SGLANG_CUSTOM_MEM_POOL is not supported on --device xpu; unset it."
             )
 
     # Check metrics labels
@@ -743,6 +746,14 @@ def check_server_args(server_args: Any):
             )
     if cfg.gc_freeze_on_idle_secs < 0:
         raise ValueError("--gc-freeze-on-idle-secs must be >= 0.")
+    if cfg.gc_freeze_after_batches < 0 or cfg.gc_freeze_every_batches < 0:
+        raise ValueError(
+            "--gc-freeze-after-batches and --gc-freeze-every-batches must be >= 0."
+        )
+    if cfg.gc_freeze_every_batches > 0 and cfg.gc_freeze_after_batches == 0:
+        raise ValueError(
+            "--gc-freeze-every-batches requires --gc-freeze-after-batches > 0."
+        )
 
     if cfg.kv_canary_sweep_interval > 0 and cfg.kv_canary == "none":
         raise ValueError(
@@ -773,6 +784,61 @@ def validate_mm_preprocessing_device(cfg: Any) -> None:
             "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
             "which preprocesses on CPU to match the trainer."
         )
+
+
+def validate_metrics_server_port(server_args: Any) -> None:
+    """Validate ``--metrics-server-port`` before model loading or dummy short-circuit."""
+    cfg = resolving_view(server_args)
+    if cfg.metrics_server_port is None:
+        return
+
+    if not (1 <= cfg.metrics_server_port <= 65535):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must be between 1 and 65535"
+        )
+    if not cfg.enable_metrics:
+        raise ValueError("--metrics-server-port requires --enable-metrics")
+    if cfg.metrics_server_port == cfg.port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --port ({cfg.port})"
+        )
+    effective_grpc_port = (
+        cfg.grpc_port if cfg.grpc_port is not None else envs.SGLANG_GRPC_PORT.get()
+    )
+    if (
+        effective_grpc_port is not None
+        and cfg.metrics_server_port == effective_grpc_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --grpc-port ({effective_grpc_port})"
+        )
+    if (
+        cfg.disaggregation_mode != "null"
+        and cfg.metrics_server_port == cfg.disaggregation_bootstrap_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+            f"--disaggregation-bootstrap-port ({cfg.disaggregation_bootstrap_port})"
+        )
+    if cfg.nccl_port is not None and cfg.metrics_server_port == cfg.nccl_port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --nccl-port ({cfg.nccl_port})"
+        )
+    if cfg.dist_init_addr and not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get():
+        from sglang.srt.utils.network import NetworkAddress
+
+        dist_init_port = NetworkAddress.parse(cfg.dist_init_addr).port
+        if cfg.metrics_server_port == dist_init_port:
+            raise ValueError(
+                f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+                f"--dist-init-addr port ({dist_init_port})"
+            )
+    if cfg.encoder_only:
+        raise ValueError("--metrics-server-port is not supported with --encoder-only")
+    if cfg.grpc_mode:
+        raise ValueError("--metrics-server-port is not supported with --grpc-mode")
+    if cfg.use_ray:
+        raise ValueError("--metrics-server-port is not supported with --use-ray")
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

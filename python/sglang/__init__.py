@@ -1,13 +1,11 @@
 """SGLang public API."""
 
-import os as _os
 import platform as _platform
 import sys as _sys
 
-if (
-    "SGLANG_LIVE_UPDATE_PKG_ROOT" in _os.environ
-    and "SGLANG_LIVE_UPDATE_RECORD_DIR" in _os.environ
-):
+from sglang.srt.environ import envs as _envs
+
+if _envs.SGLANG_LIVE_UPDATE_PKG_ROOT.get() and _envs.SGLANG_LIVE_UPDATE_RECORD_DIR.get():
     from sglang.srt.live_update.bootstrap import arm_from_copy as _arm_from_copy
 
     _arm_from_copy()
@@ -18,10 +16,14 @@ from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as 
 # those claim these cache dirs early, and the first value set is the one that
 # sticks. Safe here -- environ has no heavy dependency (no torch).
 from sglang.srt.environ import (
+    keep_triton_blackwell_ptxas as _keep_triton_blackwell_ptxas,
+)
+from sglang.srt.environ import (
     redirect_third_party_caches as _redirect_third_party_caches,
 )
 
 _redirect_third_party_caches()
+_keep_triton_blackwell_ptxas()
 
 from sglang._logging_once import install_logging_once as _install_logging_once
 

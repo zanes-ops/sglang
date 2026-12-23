@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 _NOTHING_RECEIVED = IntakeCounter()
 
 
+def _unaccounted_chunk_tokens(prefix_len: int, allocated_len: int, seq_len: int) -> int:
+    """Estimate the tail not already included in the KV accounting."""
+    return seq_len - (prefix_len if prefix_len > allocated_len else allocated_len)
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerLoadInquirer:
     max_total_num_tokens: int
@@ -57,12 +62,14 @@ class SchedulerLoadInquirer:
     get_chunked_req: Callable
     get_request_lists: Callable
     get_disagg_decode_prealloc_queue: Callable
+    get_disagg_prefill_bootstrap_queue: Callable
     get_spec_total_num_accept_tokens: Callable
     get_spec_total_num_forward_ct: Callable
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
     get_total_prefill_steps: Callable[[], int] | None = None
+    live_update_enabled: bool = False
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -179,8 +186,14 @@ class SchedulerLoadInquirer:
         # in num_used_tokens; prefix_len lags the chunk just run until the next pass.
         chunked_req = self.get_chunked_req()
         if chunked_req is not None:
-            held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
-            num_total_tokens += max(0, chunked_req.seqlen - held)
+            prefix = chunked_req.prefix_len
+            allocated = chunked_req.kv.kv_allocated_len
+            length = chunked_req.seqlen
+            if self.live_update_enabled and type(prefix) is type(allocated) is type(length) is int:
+                pending = _unaccounted_chunk_tokens(prefix, allocated, length)
+                num_total_tokens += max(0, min(length, pending))
+            else:
+                num_total_tokens += max(0, length - max(prefix, allocated))
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
         memory = None
@@ -218,7 +231,7 @@ class SchedulerLoadInquirer:
             )
 
         mode_str = "null"
-        prefill_bootstrap = prefill_inflight = 0
+        prefill_bootstrap = prefill_inflight = prefill_bootstrap_reserved = 0
         decode_prealloc = decode_transfer = decode_retracted = 0
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
@@ -230,6 +243,9 @@ class SchedulerLoadInquirer:
                 lists[ListKind.PD_ROOM_WAITERS]
             )
             prefill_inflight = len(lists[ListKind.PD_SENDING])
+            prefill_bootstrap_reserved = (
+                self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs
+            )
         elif mode == DisaggregationMode.DECODE:
             mode_str = "decode"
             decode_prealloc = len(lists[ListKind.PD_PREALLOC])
@@ -260,6 +276,7 @@ class SchedulerLoadInquirer:
             kv_transfer_latency_ms=stats.kv_transfer_latency_ms,
             decode_host_pool_blocked=decode_host_pool_blocked,
             decode_host_staged_landed_reqs=decode_host_staged_landed,
+            prefill_bootstrap_reserved_reqs=prefill_bootstrap_reserved,
         )
 
         queues = QueueMetrics(

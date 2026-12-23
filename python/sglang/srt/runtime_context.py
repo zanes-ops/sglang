@@ -39,6 +39,8 @@ import msgspec
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from weakref import WeakSet
+
     from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
@@ -199,6 +201,11 @@ def should_use_elastic_mooncake_ep(
 def attn_tp_size_of(cfg: Any):
     """`attn_tp_size`, computed at publish. See `parallel_widths_of`."""
     return parallel_widths_of(cfg)["attn_tp_size"]
+
+
+def live_update_enabled_of(cfg: Any) -> bool:
+    """Only explicit opt-in. Existing standalone workers may have a partial config."""
+    return getattr(cfg, "enable_live_update", False) is True
 
 
 def attn_dp_enabled_of(cfg: Any) -> bool:
@@ -544,6 +551,34 @@ def is_control_broadcast_local() -> bool:
     )
 
 
+def is_pure_pd_decode() -> bool:
+    """Whether this worker is a PD decode-only server that cannot switch roles.
+
+    Returns False when runtime context has not been published (e.g. standalone
+    unit tests that instantiate models directly).
+    """
+    try:
+        disagg = get_disagg()
+    except ValueError:
+        return False
+    return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
+
+
+def should_skip_vision_tower(config: Any = None) -> bool:
+    """Whether a VLM should skip constructing and loading its vision tower.
+
+    True for ``--language-model-only`` checkpoints and pure PD decode workers
+    (which receive prefilled KV cache and never run vision encoding), while
+    keeping ``--encoder-only`` servers intact.
+    """
+    if config is not None and getattr(config, "encoder_only", False):
+        return False
+    if config is not None and getattr(config, "language_model_only", False):
+        return True
+    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    return is_pure_pd_decode()
+
+
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.
 
@@ -607,6 +642,8 @@ class MoeFlags(_FlagGroupBase):
     # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
     deepep_mode: Any = None
+    mscclpp_mode: Any = None
+    mscclpp_ep_layout: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
@@ -673,8 +710,12 @@ class Resources(_FlagGroupBase):
     # CUDA graph memory pool shared across the prefill and decode graph
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
+    # For a live pool, None means at least one user has no release hook.
+    graph_memory_pool_holders: WeakSet[object] | None = None
+    # A peer kept this pool alive across a breakable backend's cleanup.
+    graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
-    graph_tms_slot: Optional[int] = None
+    graph_tms_slot: int | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None
@@ -756,6 +797,9 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # One-shot NPU router contract: TopK emits valid, distinct expert ids on
+        # every row (including zero-weight padded rows). Consumed by ascend_ops.
+        "npu_moe_valid_topk_ids": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
@@ -782,6 +826,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_moe_valid_topk_ids",
         }
     )
 
@@ -1345,6 +1390,28 @@ def get_context() -> RuntimeContext:
 
 def get_parallel() -> ParallelContext:
     return _PARALLEL
+
+
+def uses_multimodal_ipc() -> bool:
+    """Select the same request protocol on every process in an MM deployment."""
+    args = _CONTEXT._server_args
+    if args is None:
+        return False
+    config = getattr(args, "_model_config", None)
+    if config is not None and getattr(config, "is_multimodal", False) is True:
+        return True
+    # A split encoder can serve a language rank with no local vision tower.
+    # The standalone --language-model-only mode rejects multimodal input.
+    disagg = (_CONTEXT._config_bags or {}).get("disagg")
+    if disagg is not None and (disagg.encoder_only or disagg.language_only):
+        return True
+    # Instance connectors skip local hf_config resolution at publish time, so
+    # pin every process to MessagePack instead of risking a late mismatch.
+    model = (_CONTEXT._config_bags or {}).get("model")
+    model_path = (
+        model.model_path if model is not None else getattr(args, "model_path", None)
+    )
+    return isinstance(model_path, str) and model_path.startswith("instance://")
 
 
 def get_server_args() -> ServerArgs:
@@ -2145,6 +2212,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
 
 
 def published_quantization() -> Optional[str]:

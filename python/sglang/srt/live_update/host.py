@@ -1,9 +1,8 @@
-"""Live-update transport and process ownership for the single-node HTTP server."""
+"""ASGI admission and the synchronous coordinator's bridge to the HTTP event loop."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import time
 import uuid
@@ -11,10 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import msgspec
+from sglang.srt.environ import envs
 from sglang.srt.live_update import recorder
 from sglang.srt.live_update.kernels import TritonKernelAdapter
 from sglang.srt.live_update.manager import (
-    EngineState,
     LiveUpdateManager,
     Phase,
     RankStep,
@@ -28,11 +27,18 @@ from sglang.srt.live_update.warm_restart import (
     WeightCacheGenerationTracker,
 )
 
-logger = logging.getLogger(__name__)
+
+def _strip_root_path(scope: dict) -> str:
+    raw = scope.get("path", "")
+    rp = (scope.get("root_path") or "").rstrip("/")
+    if rp and (raw == rp or raw.startswith(rp + "/")):
+        stripped = raw[len(rp) :]
+        return stripped or "/"
+    return raw
 
 
 class Admission:
-    """Event-loop-only ownership of HTTP admission, including streaming bodies."""
+    """Only the ASGI loop touches these fields. Cancellation does not reopen a writer."""
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
@@ -42,57 +48,39 @@ class Admission:
     @property
     def closed(self):
         manager = self.tokenizer.live_update_manager
-        return self.writer is not None or (
-            manager is not None and manager.status().state == EngineState.UNHEALTHY
-        )
+        return self.writer is not None or (manager is not None and getattr(manager, "is_unhealthy", True))
+
+    def _done(self, task):
+        self.writer = None
+        if not task.cancelled():
+            task.exception()
 
     async def execute(self, phase, call):
         from sglang.srt.managers.io_struct import LiveUpdateReqOutput
 
         if phase not in (Phase.COMMIT, Phase.RESTART, Phase.ROLLBACK):
             return await call()
-        if self.writer is not None or self.active or self.tokenizer.rid_to_state:
-            return LiveUpdateReqOutput(
-                success=False,
-                error_code="busy",
-                message="Engine is busy; retry when idle",
-            )
-
-        # Disconnects must not reopen admission while to_thread is still mutating.
-        def done(task):
-            self.writer = None
-            if not task.cancelled():
-                task.exception()
-
+        if self.writer or self.active or self.tokenizer.rid_to_state:
+            return LiveUpdateReqOutput(success=False, error_code="busy", message="Engine is busy")
         self.writer = asyncio.create_task(call())
-        self.writer.add_done_callback(done)
+        self.writer.add_done_callback(self._done)
         return await asyncio.shield(self.writer)
 
 
 class LiveUpdateMiddleware:
     def __init__(self, app, admission):
-        self.app = app
-        self.admission = admission
+        self.app, self.admission = app, admission
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            return await self.app(scope, receive, send)
-        root_path = (scope.get("root_path") or "").rstrip("/")
-        path = scope["path"]
-        rel_path = (
-            path[len(root_path) :]
-            if root_path and path.startswith(root_path + "/")
-            else path
-        )
-        if rel_path == "/live_update":
+        kind = scope["type"]
+        if kind not in ("http", "websocket") or kind == "http" and _strip_root_path(scope) == "/live_update":
             return await self.app(scope, receive, send)
         if self.admission.closed:
+            if kind == "websocket":
+                return await send({"type": "websocket.close", "code": 1013})
             from starlette.responses import JSONResponse
 
-            response = JSONResponse(
-                {"error": "Engine temporarily unavailable"}, status_code=503
-            )
-            return await response(scope, receive, send)
+            return await JSONResponse({"error": "Engine temporarily unavailable"}, 503)(scope, receive, send)
         self.admission.active += 1
         try:
             return await self.app(scope, receive, send)
@@ -101,203 +89,166 @@ class LiveUpdateMiddleware:
 
 
 class HttpWorkerSupervisor:
-    """Synchronous manager calls run off-loop. Only the serving loop touches ZMQ."""
-
-    def __init__(self, tokenizer, handles, daemons, coordinator):
-        self.tokenizer = tokenizer
-        self.handles = handles
-        self.daemons = daemons
-        self.coordinator = coordinator
+    def __init__(self, tokenizer, handles, daemons):
+        self.tm, self.handles, self.daemons = tokenizer, handles, daemons
         self.daemon_generation = 0
-        self._restart_deadline: float | None = None
+        self.deadline = None
+        self.waiters = {}
 
     def expected_processes(self):
         group = self.handles.scheduler_result
         gen = self.handles.generation
         roster = [(ProcessRole.HTTP, 0, os.getpid(), 0)]
-        for role, children, generation in (
+        for role, workers, generation in (
             (ProcessRole.RANK, group.scheduler_procs, gen),
             (ProcessRole.DETOKENIZER, group.detokenizer_procs, gen),
             (ProcessRole.WEIGHT_DAEMON, self.daemons, self.daemon_generation),
         ):
-            for rank, proc in enumerate(children):
-                if not proc.is_alive():
-                    raise RuntimeError(
-                        f"{role.value}[{rank}] exited before live update"
-                    )
-                roster.append((role, rank, proc.pid, generation))
+            for rank, worker in enumerate(workers):
+                if not worker.is_alive():
+                    raise RuntimeError(f"{role}[{rank}] exited")
+                roster.append((role, rank, worker.pid, generation))
         return roster
 
-    def _on_loop(self, coroutine, deadline_s):
-        future = asyncio.run_coroutine_threadsafe(coroutine, self.tokenizer.event_loop)
+    def receive(self, output):
+        # Distinct request ids even across barriers of the same transaction.
+        waiter = self.waiters.get(output.rid)
+        if waiter and not waiter.done():
+            waiter.set_result(output)
+
+    async def _exchange(self, request):
+        waiter = self.waiters[request.rid] = asyncio.get_running_loop().create_future()
         try:
-            return future.result(timeout=deadline_s)
+            await self.tm._async_dispatch_to_scheduler(request)
+            return await waiter
+        finally:
+            self.waiters.pop(request.rid, None)
+
+    def _on_loop(self, coro, timeout):
+        future = asyncio.run_coroutine_threadsafe(coro, self.tm.event_loop)
+        try:
+            return future.result(timeout=max(0.0, timeout))
         except TimeoutError:
             future.cancel()
-            raise TimeoutError("Live update worker RPC timed out") from None
+            raise TimeoutError("Live update RPC timed out") from None
 
-    def _request(self, deadline_s, **kwargs):
+    def _request(self, timeout, **kwargs):
         from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
 
-        request = LiveUpdateWorkerReqInput(**kwargs)
-        result = self._on_loop(
-            self.tokenizer.live_update_worker_communicator(request), deadline_s
-        )
-        if len(result) != 1:
-            raise RuntimeError("Missing or duplicate live update worker response")
-        if not result[0].replies or any(
-            item.get("tx_id") != request.tx_id for item in result[0].replies
-        ):
-            raise RuntimeError("Stale live update worker response")
-        return result
+        req = LiveUpdateWorkerReqInput(rid=uuid.uuid4().hex, **kwargs)
+        output = self._on_loop(self._exchange(req), timeout)
+        if not output.replies or any(row.get("tx_id") != req.tx_id for row in output.replies):
+            raise RuntimeError("Stale live update response")
+        return output
 
-    def run_rank_step(
-        self,
-        *,
-        tx_id,
-        step,
-        deadline_s,
-        old_files=None,
-        files=None,
-        plan=None,
-        kernel_builds=(),
-        graph_command=None,
-    ):
-        outputs = self._request(
+    def run_rank_step(self, tx_id, step, deadline_s=120.0, plan=None, kernel_builds=(), **kwargs):
+        reply = self._request(
             deadline_s,
             tx_id=tx_id,
             step=step.value,
-            old_files=dict(old_files or {}),
-            files=dict(files or {}),
-            plan_payload=msgspec.to_builtins(plan) if plan is not None else None,
+            plan_payload=msgspec.to_builtins(plan),
             kernel_builds_payload=msgspec.to_builtins(list(kernel_builds)),
-            graph_payload=(
-                msgspec.to_builtins(graph_command)
-                if graph_command is not None
-                else None
-            ),
+            **kwargs,
         )
-        return decode_rank_step_replies(outputs)
+        return decode_rank_step_replies([reply])
 
-    def collect_records(self, *, deadline_s=30.0):
+    def collect_records(self, deadline_s=30.0):
         end = time.monotonic() + deadline_s
+        ranks = self.run_rank_step(uuid.uuid4().hex, RankStep.SNAPSHOT, deadline_s)
+        if any(not r.ok or r.step != RankStep.SNAPSHOT or not r.record for r in ranks):
+            raise RuntimeError("Missing rank snapshot")
+        return [*(r.record for r in ranks), *self.collect_observers(end - time.monotonic())]
+
+    def collect_observers(self, deadline_s):
+        reply = self._request(deadline_s, tx_id=uuid.uuid4().hex, step="detokenizer_snapshot")
         records = [recorder.serving_snapshot()]
-        ranks = self.run_rank_step(
-            tx_id=uuid.uuid4().hex, step=RankStep.SNAPSHOT, deadline_s=deadline_s
-        )
-        for rank in ranks:
-            if not rank.ok or rank.step != RankStep.SNAPSHOT or rank.record is None:
-                raise RuntimeError(rank.error or "Missing live update rank snapshot")
-            records.append(rank.record)
-        detok = self._request(
-            end - time.monotonic(), tx_id=uuid.uuid4().hex, step="detokenizer_snapshot"
-        )
-        records.extend(
-            msgspec.convert(item["record"], StageRecord) for item in detok[0].replies
-        )
-        if self.daemons:
-            # Only read weight-production records from daemon PIDs we started.
-            # Their generation can outlive multiple scheduler replacements.
-            folder = Path(os.environ["SGLANG_LIVE_UPDATE_RECORD_DIR"])
-            records.extend(
-                recorder.load_records(
-                    [str(folder / f"record-{proc.pid}.json") for proc in self.daemons]
-                )
-            )
+        records.extend(msgspec.convert(row["record"], type=StageRecord) for row in reply.replies)
+        folder = Path(recorder.get_out_dir())
+        records.extend(recorder.load_records([folder / f"record-{d.pid}.json" for d in self.daemons]))
         return records
 
-    async def _warm_workers(self):
+    def check_workers(self, timeout):
+        from sglang.srt.live_update.capabilities import build_capabilities
+
+        records = self.collect_records(timeout)
+        identities = [(r.role, r.rank, r.pid, r.generation) for r in records]
+        if sorted(identities) != sorted(self.expected_processes()):
+            raise RuntimeError(f"Invalid live process roster {identities}")
+        for r in records:
+            if not r.coverage_complete or r.monitoring_gap or r.coverage_gap or r.missing:
+                raise RuntimeError(
+                    f"Incomplete {r.role}[{r.rank}] evidence: {r.missing}, gap={r.coverage_gap}"
+                )
+        if not build_capabilities(records, expected_processes=identities).ready:
+            raise RuntimeError("Worker generation or weight daemon identity mismatch")
+        return records
+
+    async def _warm(self):
         from sglang.srt.managers.io_struct import GenerateReqInput
 
-        tm = self.tokenizer
-        if tm.is_generation and not tm.server_args.skip_server_warmup:
+        if self.tm.is_generation and not self.tm.server_args.skip_server_warmup:
             req = GenerateReqInput(
-                input_ids=[10, 11, 12],
-                sampling_params={"max_new_tokens": 2, "temperature": 0},
+                input_ids=[10, 11, 12], sampling_params={"max_new_tokens": 2, "temperature": 0}
             )
-            async for _ in tm.generate_request(req):
+            async for _ in self.tm.generate_request(req):
                 pass
-            if not (await tm.flush_cache()).success:
-                raise RuntimeError("Failed to clear the new workers' warmup cache")
+            if not (await self.tm.flush_cache()).success:
+                raise RuntimeError("Worker warmup flush failed")
 
-    def warm_restart(
-        self,
-        *,
-        tree_digest,
-        weight_digest,
-        forward_digest,
-        reload_weights,
-        invalidate_graph_archive,
-        active_kernels,
-        deadline_s,
-    ):
-        end = time.monotonic() + deadline_s
-        self._restart_deadline = end
-        try:
-            # Fresh ranks import all committed kernel sources from the engine copy.
-            self.coordinator.warm_restart(
-                tree_digest=tree_digest,
-                weight_digest=weight_digest,
-                forward_digest=forward_digest,
-                reload_weights=reload_weights,
-                invalidate_graph_archive=invalidate_graph_archive,
-                deadline=end,
-            )
-            rem = end - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError("Warm restart exceeded deadline before warmup")
-            self._on_loop(self._warm_workers(), rem)
-            rem = end - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(
-                    "Warm restart exceeded deadline before worker check"
-                )
-            self.check_workers(rem)
-            if time.monotonic() > end:
-                raise TimeoutError("Warm restart exceeded deadline after worker check")
-        finally:
-            self._restart_deadline = None
+    def warm_restart(self, *, deadline_s, **kwargs):
+        self.deadline = time.monotonic() + deadline_s
 
-    def check_workers(self, deadline_s):
-        expected = self.expected_processes()
-        records = self.collect_records(deadline_s=deadline_s)
-        got = [(r.role, r.rank, r.pid, r.generation) for r in records]
-        if len(got) != len(expected) or set(got) != set(expected):
-            raise RuntimeError(f"Worker readiness mismatch: {got} != {expected}")
-        for r in records:
-            if not r.coverage_complete:
-                logger.warning(
-                    "Incomplete live update coverage for %s[%s]: %s",
-                    r.role,
-                    r.rank,
-                    r.missing,
-                )
+        def ready():
+            self._on_loop(self._warm(), self.deadline - time.monotonic())
+            self.check_workers(self.deadline - time.monotonic())
+
+        self.coordinator.warm_restart(deadline=self.deadline, ready=ready, **kwargs)
+
+    def refresh_daemons(self, digest, generation):
+        from sglang.srt.entrypoints.engine import Engine
+
+        Engine._terminate_weight_cache_daemons(self.daemons)
+        self.daemons[:] = Engine._launch_weight_cache_daemons(
+            self.handles.server_args, timeout_s=self.deadline - time.monotonic()
+        )
+        self.daemon_generation = self.handles.generation
+
+    def _child(self, pid):
+        g = self.handles.scheduler_result
+        return next(p for p in (*g.scheduler_procs, *g.detokenizer_procs) if p.pid == pid)
+
+    def kill(self, pid, sig):
+        if self._child(pid).is_alive():
+            os.kill(pid, sig)
+
+    def reap(self, pid):
+        worker = self._child(pid)
+        worker.join(timeout=max(0.0, min(10.0, self.deadline - time.monotonic())))
+        if worker.is_alive():
+            raise RuntimeError(f"Worker {pid} did not exit")
 
 
 def prepare_source_tree():
-    """Overlap the one-time source scan with loading weights in the child processes."""
-    from sglang.srt.live_update.plan import _TreeIndex
-
     def scan():
-        tree = SourceTree(os.environ["SGLANG_LIVE_UPDATE_PKG_ROOT"])
+        tree = SourceTree(envs.SGLANG_LIVE_UPDATE_PKG_ROOT.get())
         tree.digest()
-        tree.weight_digest()
-        tree.forward_digest()
-        # Keep only per-file facts. Each candidate computes its own import graph.
-        _TreeIndex(Path(tree.root), tree._file_index_cache)
+        tree.weight_producer_digest()
         return tree
 
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-update-index")
-    try:
-        return executor.submit(scan)
-    finally:
-        executor.shutdown(wait=False)
+    executor = ThreadPoolExecutor(1)
+    result = executor.submit(scan)
+    executor.shutdown(wait=False)
+    return result
 
 
-def wire_http_server(
-    *,
+def default_kernel_adapters(artifact_root=None):
+    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
+    return TritonKernelAdapter(), CudaJitKernelAdapter(artifact_root=artifact_root)
+
+
+def _supervisor(
     tree,
-    app,
     server_args,
     tokenizer,
     template,
@@ -308,153 +259,85 @@ def wire_http_server(
     scheduler_target,
     detokenizer_target,
     publish_info,
-    launch_callback,
 ):
     from sglang.srt.entrypoints.engine import Engine
     from sglang.srt.managers.tokenizer_manager import ServerStatus
-    from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.runtime_context import get_exec, get_model, get_observability
+    from sglang.srt.runtime_context import get_model
+    from sglang.srt.utils.foundry_adapter import get_foundry_adapter
     from sglang.srt.utils.watchdog import SubprocessWatchdog
 
+    if get_foundry_adapter().enabled:
+        raise ValueError("Live updates cannot use persistent CUDA graph archives")
     recorder.bind_process(ProcessRole.HTTP)
-    mode = get_model().weight_cache_mode
+    daemon = get_model().weight_cache_mode == "daemon"
+    tracker = WeightCacheGenerationTracker(tree.weight_producer_digest() if daemon else "")
     handles = WarmRestartHandles(
-        server_args=server_args,
-        # Reuse the parent and its bound IPC sockets, event loop, signal
-        # handlers and serving handlers. Only their worker peers are replaced.
-        init_tokenizer_manager_fn=lambda *_: (tokenizer, template),
-        run_scheduler_process_fn=scheduler_target,
-        run_detokenizer_process_fn=detokenizer_target,
-        scheduler_result=group,
-        watchdog=watchdog,
-        weight_tracker=WeightCacheGenerationTracker(
-            tree.weight_digest() if daemons or mode == "client" else ""
-        ),
+        server_args,
+        lambda *_: (tokenizer, template),
+        scheduler_target,
+        detokenizer_target,
+        group,
+        watchdog,
+        weight_tracker=tracker,
     )
-
-    def refresh_daemons(digest, generation):
-        # WarmRestartCoordinator sets SGLANG_LIVE_UPDATE_GEN = handles.generation + 1
-        # before invoking refresh, so spawned daemons record that generation.
-        Engine._terminate_weight_cache_daemons(daemons)
-        rem_timeout = None
-        if supervisor._restart_deadline is not None:
-            rem_timeout = max(0.0, supervisor._restart_deadline - time.monotonic())
-        daemons[:] = Engine._launch_weight_cache_daemons(
-            server_args, timeout_s=rem_timeout
-        )
-        supervisor.daemon_generation = handles.generation + 1
-
-    def child(pid):
-        current = handles.scheduler_result
-        return next(
-            p
-            for p in (*current.scheduler_procs, *current.detokenizer_procs)
-            if p.pid == pid
-        )
-
-    def stop_worker(pid, sig):
-        worker = child(pid)
-        if worker.is_alive():
-            os.kill(pid, sig)
-
-    def reap_worker(pid):
-        worker = child(pid)
-        wait_s = 10.0
-        if supervisor._restart_deadline is not None:
-            # Always keep a bounded 5s floor so TimeoutError cleanup after an
-            # expired deadline still reaps SIGKILLed workers cleanly.
-            wait_s = max(
-                5.0, min(wait_s, supervisor._restart_deadline - time.monotonic())
-            )
-        worker.join(timeout=wait_s)
-        if worker.is_alive():
-            raise RuntimeError(
-                f"Old worker pid={pid} remained alive after teardown; cannot reuse IPC endpoints"
-            )
-
-    def set_teardown_state(active: bool) -> None:
-        if active:
-            tokenizer._live_update_teardown_active = True
-            return
-        # All old workers have been SIGKILLed and reaped; drain any SIGQUIT
-        # already queued on the HTTP asyncio loop and clear the guard ON the
-        # loop itself so the guard can never drop before queued callbacks run.
-        loop = getattr(tokenizer, "event_loop", None)
-        if loop is not None and loop.is_running():
-            async def _drain_and_clear() -> None:
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                tokenizer._live_update_teardown_active = False
-
-            try:
-                asyncio.run_coroutine_threadsafe(_drain_and_clear(), loop).result(
-                    timeout=10.0
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    "Timed out draining HTTP loop after worker teardown"
-                ) from exc
-        else:
-            tokenizer._live_update_teardown_active = False
-
-    coordinator = WarmRestartCoordinator(
+    host = HttpWorkerSupervisor(tokenizer, handles, daemons or [])
+    host.coordinator = WarmRestartCoordinator(
         handles,
         port_args_factory=lambda _: ports,
         launch_schedulers_fn=Engine._launch_scheduler_processes,
         launch_detokenizers_fn=Engine._launch_detokenizer_subprocesses,
         watchdog_factory=SubprocessWatchdog,
-        # This scheduler supplies max_req_input_len. The coordinator already
-        # applies it to the surviving tokenizer before publishing the new info.
-        set_global_state_fn=lambda _tm, _tpl, info: publish_info(info),
         server_up_status=ServerStatus.Up,
-        refresh_weight_daemon_fn=refresh_daemons if mode == "daemon" else None,
-        kill_fn=stop_worker,
-        reap_fn=reap_worker,
-        on_teardown_state_fn=set_teardown_state,
+        set_global_state_fn=lambda tm, tpl, info: publish_info(info),
+        refresh_weight_daemon_fn=host.refresh_daemons,
+        kill_fn=host.kill,
+        reap_fn=host.reap,
+        on_teardown_state_fn=lambda active: setattr(tokenizer, "_live_update_teardown_active", active),
     )
-    supervisor = HttpWorkerSupervisor(tokenizer, handles, daemons, coordinator)
+    return host
+
+
+def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import get_disagg, get_exec, get_observability
+
+    host = _supervisor(tree, tokenizer=tokenizer, **workers)
     graph = get_exec().graph.cuda_graph_config
-    can_rebuild = (
+    certified = (
         graph is not None
         and graph.decode.backend in (Backend.FULL, Backend.DISABLED)
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
-        and not bool(get_observability().forward_hooks)
+        and not get_observability().forward_hooks
     )
-    from sglang.srt.environ import envs
-    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
-
+    disagg = get_disagg()
     manager = LiveUpdateManager(
-        source_tree=tree,
-        supervisor=supervisor,
-        kernels=(
-            TritonKernelAdapter(),
-            CudaJitKernelAdapter(
-                artifact_root=Path(tree.root).parent / "cuda_jit_artifacts"
-            ),
-        ),
+        tree,
+        host,
+        default_kernel_adapters(Path(tree.root).parent / "artifacts"),
+        backend_certified=certified,
         allow_live_runtime=True,
-        require_state_guard=True,
-        backend_certified=can_rebuild,
-        graph_update_enabled=bool(envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get()),
+        text_only=(
+            getattr(tokenizer.model_config, "is_multimodal", None) is False
+            and getattr(tokenizer, "mm_processor", False) is None
+            and disagg.encoder_only is False
+            and disagg.language_model_only is False
+            and disagg.language_only is False
+            and disagg.disaggregation_mode == "null"
+        ),
     )
+    tokenizer.live_update_transport = host
     tokenizer.live_update_admission = Admission(tokenizer)
     app.add_middleware(LiveUpdateMiddleware, admission=tokenizer.live_update_admission)
 
     def after_warmup():
-        # Called on the warmup thread. Do not publish readiness until every
-        # expected process has replied through the real control transport.
         try:
             recorder.finish_warmup()
-            supervisor.check_workers(120.0)
+            manager._records(host.check_workers(120.0))
         except Exception as exc:
             tokenizer.live_update_startup_error = str(exc)
-            logger.exception("Live update initialization failed")
             raise
         tokenizer.live_update_manager = manager
-        logger.info(
-            "Live update ready; tree=%s, graph rebuild=%s", tree.digest(), can_rebuild
-        )
-        if launch_callback is not None:
+        if launch_callback:
             launch_callback()
 
     return after_warmup

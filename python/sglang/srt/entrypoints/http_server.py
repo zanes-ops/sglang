@@ -33,7 +33,7 @@ import threading
 import time
 import traceback
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -50,7 +50,6 @@ from typing import (
 )
 
 import aiohttp
-import meteorjson
 import numpy as np
 import requests
 import setproctitle
@@ -140,6 +139,7 @@ from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
     build_model_info_fields,
     build_server_info,
+    dedicated_metrics_server,
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
@@ -175,7 +175,6 @@ from sglang.srt.managers.io_struct import (
     GetWeightsByNameReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsUpdateGroupReqInput,
-    LiveUpdateReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     OpenSessionReqInput,
@@ -241,6 +240,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -358,7 +358,8 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        metrics_renderer = add_prometheus_middleware(app)
+        if get_observability().metrics_server_port is None:
+            metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -449,6 +450,14 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
+    # Built-in web tools on /v1/chat/completions and /v1/responses serve any
+    # tool-calling model, so they run the configured backend directly instead of
+    # the harmony tool server, and this lifespan owns that client's lifetime.
+    from sglang.srt.entrypoints.search.backend import create_web_search_backend
+
+    web_search_backend = create_web_search_backend()
+    fast_api_app.state.openai_serving_chat.web_search_backend = web_search_backend
+
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,
@@ -459,6 +468,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.template_manager,
             enable_prompt_tokens_details=True,
             tool_server=tool_server,
+        )
+        fast_api_app.state.openai_serving_responses.web_search_backend = (
+            web_search_backend
         )
     except Exception as e:
         # Optional endpoint; a load failure (e.g. the gpt-oss harmony vocab
@@ -495,8 +507,17 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if tool_server is not None and hasattr(tool_server, "aclose"):
-            await tool_server.aclose()
+        try:
+            if tool_server is not None and hasattr(tool_server, "aclose"):
+                await tool_server.aclose()
+        finally:
+            # One client's close must not leave the other's socket open.
+            if web_search_backend is not None:
+                await web_search_backend.close()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -505,15 +526,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
-    bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and on numbers past the float64 range: those now 400
-    instead of parsing. Integers past 64 bits decode as floats, not ints.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -567,7 +584,10 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
+    get_spec,
+    live_update_enabled_of,
     publish,
 )
 
@@ -942,8 +962,8 @@ async def server_info(request: Request):
     ] = await _global_state.tokenizer_manager.get_internal_state()
 
     server_args = _global_state.tokenizer_manager.server_args
-    extra_info: Dict[str, Any] = {}
-    if server_args.enable_live_update:
+    extra_info: dict[str, Any] = {}
+    if live_update_enabled_of(server_args):
         extra_info["live_update"] = (
             _global_state.tokenizer_manager.get_live_update_status()
         )
@@ -1060,6 +1080,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
+                _add_error_param(out["error"], e)
                 logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
                 done_sent = True
@@ -1729,19 +1750,40 @@ async def pd_role_switch(
 
 
 @app.api_route("/live_update", methods=["POST"])
-async def live_update(obj: Annotated[LiveUpdateReqInput, Body()], request: Request):
+async def live_update(request: Request):
     """Check, prepare, commit, roll back, or warm-restart a live code update (#55337).
-    Requires --enable-live-update and --admin-api-key."""
+    Requires --enable-live-update and --admin-api-key; strictly decoded via msgspec."""
+    from sglang.srt.managers.io_struct import parse_live_update_http_json
+    from sglang.srt.utils.auth import AuthLevel, decide_request_auth
+
+    # A root_path like /metrics may be exempt from the shared middleware.
+    # Enforce the admin policy on this route itself before reading any code.
+    decision = decide_request_auth(
+        method="POST",
+        path="/live_update",
+        authorization_header=request.headers.get("authorization"),
+        api_key=None,
+        admin_api_key=get_serving().admin_api_key,
+        auth_level=AuthLevel.ADMIN_FORCE,
+    )
+    if not decision.allowed:
+        return ORJSONResponse(
+            {"error": "Unauthorized"}, status_code=decision.error_status_code
+        )
+
+    try:
+        raw_body = await request.body()
+        obj = parse_live_update_http_json(raw_body)
+    except (TypeError, ValueError) as exc:
+        return ORJSONResponse(
+            {"success": False, "error_code": "invalid_request", "message": str(exc)},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
     try:
         result = await _global_state.tokenizer_manager.live_update(obj, request)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - control plane error response
         return _create_error_response(e)
-    if result.success:
-        status_code = HTTPStatus.OK
-    elif result.error_code == "not_implemented":
-        status_code = HTTPStatus.NOT_IMPLEMENTED
-    else:
-        status_code = HTTPStatus.BAD_REQUEST
+    status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
@@ -2519,15 +2561,26 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 
 def _create_error_response(e):
+    error = {"message": str(e)}
+    _add_error_param(error, e)
     return ORJSONResponse(
-        {"error": {"message": str(e)}},
+        {"error": error},
         status_code=getattr(e, "status_code", HTTPStatus.BAD_REQUEST),
     )
+
+
+def _add_error_param(error: dict, e: Exception) -> None:
+    """Add the request field a refusal names (`e.param`, when the error carries
+    one) to its error body, so a client can tell which field was refused
+    without reading the message."""
+    param = getattr(e, "param", None)
+    if param is not None:
+        error["param"] = param
 
 
 # Minimal 32x32 black PNG (base64, GLM4v requires at least 32x32 sized image)
@@ -2618,7 +2671,11 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only
         and not get_disagg().language_model_only
-        and not get_exec().features.enable_encoder_swa_bounded_replay
+        # Encoder SWA replay accepts image requests on CUDA only.
+        and (
+            not get_exec().features.enable_encoder_swa_bounded_replay
+            or get_platform().is_cuda
+        )
         and not is_mps()
     )
 
@@ -2870,6 +2927,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 
@@ -3326,6 +3385,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    reserved_metrics_socket: Optional[socket.socket] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3370,9 +3430,20 @@ def _setup_and_run_http_server(
             },
         )
 
+    metrics_stack = ExitStack()
     try:
         # Update logging configs
         set_uvicorn_logging_configs(server_args)
+
+        obs = get_observability()
+        if obs.enable_metrics and obs.metrics_server_port is not None:
+            metrics_stack.enter_context(
+                dedicated_metrics_server(
+                    get_serving().host,
+                    obs.metrics_server_port,
+                    reserved_socket=reserved_metrics_socket,
+                )
+            )
 
         if get_serving().ssl_certfile:
             logger.info(
@@ -3547,16 +3618,22 @@ def _setup_and_run_http_server(
                         _run_uvicorn_workers(
                             app_path, reserved_socket=reserved_socket, **uvicorn_options
                         )
+            # Close the dedicated metrics server (and its exposition helper) before
+            # _shutdown_schedulers_after_http_workers sweeps descendant processes.
+            metrics_stack.close()
             _shutdown_schedulers_after_http_workers(
                 router=tokenizer_manager, subprocess_watchdog=subprocess_watchdog
             )
     finally:
-        if get_serving().tokenizer_worker_num > 1:
-            if multi_tokenizer_args_shm is not None:
-                multi_tokenizer_args_shm.unlink()
-            unlink_pushed_counts(port_args.instance_id)
-            if _global_state is not None:
-                _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        try:
+            if get_serving().tokenizer_worker_num > 1:
+                if multi_tokenizer_args_shm is not None:
+                    multi_tokenizer_args_shm.unlink()
+                unlink_pushed_counts(port_args.instance_id)
+                if _global_state is not None:
+                    _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        finally:
+            metrics_stack.close()
 
 
 def launch_server(
@@ -3583,9 +3660,10 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
     try:
-        if server_args.enable_live_update:
+        if live_update_enabled_of(server_args):
             from sglang.srt.live_update.host import (
                 prepare_source_tree,
                 wire_http_server,
@@ -3607,6 +3685,7 @@ def launch_server(
             run_scheduler_process_func=run_scheduler_process_func,
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
 
         if get_parallel().node_rank >= 1:
             # _launch_subprocesses already blocked until the schedulers exited.
@@ -3635,15 +3714,27 @@ def launch_server(
                 drain.install()
             # Every listener is bound before its scheduler reports ready, so the
             # sidecar can connect at once.
-            with rust_server_sidecar(node_hosts_rust_server()):
-                if launch_callback is not None:
-                    launch_callback()
-                if drain is not None:
-                    drain.wait()
-                else:
-                    scheduler_init_result.block_until_scheduler_exits()
+            obs = get_observability()
+            with ExitStack() as metrics_stack:
+                if obs.enable_metrics and obs.metrics_server_port is not None:
+                    metrics_sock = reserved_metrics_socket
+                    reserved_metrics_socket = None
+                    metrics_stack.enter_context(
+                        dedicated_metrics_server(
+                            get_serving().host,
+                            obs.metrics_server_port,
+                            reserved_socket=metrics_sock,
+                        )
+                    )
+                with rust_server_sidecar(node_hosts_rust_server()):
+                    if launch_callback is not None:
+                        launch_callback()
+                    if drain is not None:
+                        drain.wait()
+                    else:
+                        scheduler_init_result.block_until_scheduler_exits()
         else:
-            if server_args.enable_live_update:
+            if live_update_enabled_of(server_args):
                 launch_callback = wire_http_server(
                     tree=source_tree.result(),
                     app=app,
@@ -3671,7 +3762,10 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                reserved_metrics_socket=reserved_metrics_socket,
             )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()

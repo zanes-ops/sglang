@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import hashlib
 import logging
-import math
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
@@ -116,6 +116,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     is_control_broadcast_local,
+    live_update_enabled_of,
 )
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -150,7 +151,6 @@ _COMMUNICATOR_SPECS = [
     ("check_weights", CheckWeightsReqOutput),
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
-    ("live_update_worker", LiveUpdateWorkerReqOutput),
     ("flush_cache", FlushCacheReqOutput),
     ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
@@ -232,12 +232,14 @@ class TokenizerControlMixin:
     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
     """
 
-    live_update_manager: Optional[Any] = None
+    live_update_manager: Any | None = None
     live_update_admission: Any | None = None
     live_update_startup_error = ""
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
+        if live_update_enabled_of(getattr(self, "server_args", None)):
+            dispatch_pairs.append((LiveUpdateWorkerReqOutput, self._receive_live_update))
         self._control_communicator_by_type = {}
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
@@ -528,6 +530,68 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
         req = ExpertDistributionReq(action=ExpertDistributionReqType.DUMP_RECORD)
         await self.expert_distribution_communicator(req)
+
+    def start_token_map_record_dumps(self: TokenizerManager) -> None:
+        """--speculative-token-map-record: dump finished requests from now on into
+        this run's own folder (called once the server is Up, so its warm-up
+        request is not dumped)."""
+        from sglang.srt.speculative.token_frequency import record_run_dump_folder
+
+        if self.dump_requests_folder:
+            return
+        self.dump_requests_folder = record_run_dump_folder(
+            get_spec().speculative_token_map_record_path
+        )
+        logger.info(
+            "Profiling run: dumping finished requests into %s; the token map "
+            "list is written at shutdown.",
+            self.dump_requests_folder,
+        )
+
+    def finish_token_map_record(self: TokenizerManager) -> None:
+        """Wait for the dump files still being written, then count this run's dumps
+        plus the batch not yet written into a --speculative-token-map list.
+        Synchronous (run it off the event loop); reached from SIGTERM draining,
+        the HTTP server's shutdown and ``Engine.shutdown``, written once."""
+        if (
+            getattr(self, "_token_map_record_written", False)
+            or not self.dump_requests_folder
+        ):
+            return
+        self._token_map_record_written = True
+        pending = dict(getattr(self, "dump_write_futures", {}))
+        concurrent.futures.wait(list(pending.values()))
+        # Checked on the futures too: wait() can return before their callbacks run.
+        # Both are keyed by the batch's own number, so no failure is counted twice
+        # or lost.
+        errors = dict(getattr(self, "dump_write_errors", {}))
+        for seq, f in pending.items():
+            if f.exception() is not None:
+                errors.setdefault(
+                    seq, f"{type(f.exception()).__name__}: {f.exception()}"
+                )
+        if errors:
+            raise RuntimeError(
+                f"{len(errors)} request dump write(s) failed, so the token map "
+                "would miss those requests; no token map was written. First error: "
+                + next(iter(errors.values()))
+            )
+        self._write_token_map_record()
+
+    def _write_token_map_record(self: TokenizerManager) -> None:
+        from sglang.srt.speculative.token_frequency import write_token_map_from_dumps
+
+        unwritten_requests = [(req[0], req[1]) for req in self.dump_request_list]
+        self.dump_request_list = []
+        write_token_map_from_dumps(
+            get_spec().speculative_token_map_record_path,
+            self.dump_requests_folder,
+            unwritten_requests,
+            self.model_config.vocab_size,
+            self.tokenizer,
+            get_serving().preferred_sampling_params,
+            get_spec().speculative_token_map_size,
+        )
 
     async def init_weights_update_group(
         self: TokenizerManager,
@@ -1087,7 +1151,11 @@ class TokenizerControlMixin:
             safe_to_restore=safe_to_restore,
         )
 
-    def get_live_update_status(self: TokenizerManager) -> Dict[str, Any]:
+    def _receive_live_update(self, reply):
+        if transport := getattr(self, "live_update_transport", None):
+            transport.receive(reply)
+
+    def get_live_update_status(self: TokenizerManager) -> dict[str, Any]:
         from sglang.srt.live_update.manager import LiveUpdateStatus
 
         if self.live_update_manager is not None:
@@ -1104,55 +1172,30 @@ class TokenizerControlMixin:
     async def live_update(
         self: TokenizerManager,
         obj: LiveUpdateReqInput,
-        request: Optional[fastapi.Request] = None,
+        request: fastapi.Request | None = None,
     ) -> LiveUpdateReqOutput:
+        if not live_update_enabled_of(get_exec().features):
+            return LiveUpdateReqOutput(
+                error_code="disabled", message="--enable-live-update is required"
+            )
         self.auto_create_handle_loop()
-        if not math.isfinite(obj.deadline_s) or obj.deadline_s <= 0.0:
-            return LiveUpdateReqOutput(
-                success=False,
-                error_code="bad_request",
-                message=f"deadline_s must be a positive finite number, got {obj.deadline_s!r}",
-            )
-        if not get_exec().features.enable_live_update:
-            return LiveUpdateReqOutput(
-                success=False,
-                error_code="disabled",
-                message="--enable-live-update is not set on this server",
-            )
-        if self.live_update_manager is None:
-            st = self.get_live_update_status()
-            if obj.phase == "status":
-                return LiveUpdateReqOutput(
-                    success=True,
-                    status=st,
-                    message="not_ready",
-                )
-            return LiveUpdateReqOutput(
-                success=False,
-                error_code="not_implemented",
-                status=st,
-                message="live update manager is not initialized on this server",
-            )
         from sglang.srt.live_update.manager import Phase, format_live_update_reply
 
-        phase = Phase(obj.phase)
+        if self.live_update_manager is None:
+            return LiveUpdateReqOutput(
+                success=obj.phase == "status",
+                status=self.get_live_update_status(),
+                error_code="" if obj.phase == "status" else "not_ready",
+            )
 
         async def execute():
-            reply = await asyncio.to_thread(
-                self.live_update_manager.execute,
-                phase=phase,
-                base_digest=obj.base_digest,
-                target_digest=obj.target_digest,
-                tx_id=obj.tx_id,
-                files=obj.files,
-                deadline_s=obj.deadline_s,
-                force_reload_weights=obj.force_reload_weights,
-            )
+            payload = {
+                name: getattr(obj, name) for name in LiveUpdateReqInput.__annotations__
+            }
+            reply = await asyncio.to_thread(self.live_update_manager.execute, **payload)
             return format_live_update_reply(reply)
 
-        if self.live_update_admission is None:
-            return await execute()
-        return await self.live_update_admission.execute(phase, execute)
+        return await self.live_update_admission.execute(Phase(obj.phase), execute)
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()

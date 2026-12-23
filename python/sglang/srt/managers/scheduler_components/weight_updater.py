@@ -69,7 +69,10 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
-from sglang.srt.model_executor.runner_utils.pool import get_graph_memory_saver_tag
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_graph_memory_saver_tag,
+    sync_graph_pool_reader_events,
+)
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -140,10 +143,10 @@ class SchedulerWeightUpdaterManager:
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
-    _released_graph_tags: Tuple[str, ...] = ()
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
+    _released_graph_tags: tuple[str, ...] = ()
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
@@ -590,6 +593,8 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
+            # A retraction backup may still read the KV arena on the device.
+            torch.get_device_module().synchronize()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
@@ -605,6 +610,7 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            sync_graph_pool_reader_events()
             active_tag = get_graph_memory_saver_tag()
             phys_tags = (
                 (GPU_MEMORY_TYPE_CUDA_GRAPH,)
@@ -726,13 +732,7 @@ class SchedulerWeightUpdaterManager:
         )
 
     def live_update_cuda_graph(self, params):
-        # Development entry of the live_update.cuda_graph prototype; disallowed when
-        # the formal --enable-live-update control plane owns graph history.
-        if getattr(self.scheduler, "live_update_updater", None) is not None:
-            raise RuntimeError(
-                "live_update_cuda_graph development RPC cannot run alongside --enable-live-update; "
-                "use the /live_update endpoint instead"
-            )
+        # Development entry of the live_update.cuda_graph prototype until the /live_update route lands.
         from sglang.srt.live_update.cuda_graph import rpc
 
         result = rpc.handle(

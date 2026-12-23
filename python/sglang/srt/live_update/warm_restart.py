@@ -1,275 +1,169 @@
-"""Surviving-HTTP Warm Restart coordinator and WeightCacheDaemon digest guard (Part 2).
-
-Respawns all TP ``Scheduler`` and ``DetokenizerManager`` child processes from the
-committed ``SourceTree`` while the parent HTTP / ``TokenizerManager`` process
-preserves its listening socket, PID, and ``LiveUpdateManager`` history.
-
-When ``WeightCacheDaemon`` (``#50943`` / ``#53081`` / ``#51486``) is attached:
-- ``reload_weights=False``: verifies ``weight_digest`` matches the daemon's cached
-  ``weight_code_digest`` and re-attaches via zero-copy ``vmm_fd`` / ``cudaIpc``
-  in ~1–5 s without re-reading safetensors;
-- ``reload_weights=True``: increments the weight generation key so the daemon
-  invalidates the stale tensor layout and reloads cleanly from ``SourceTree``.
-"""
+"""Replace the TP group and detokenizer while the tokenizer and HTTP listeners survive."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-import inspect
 import os
 import signal
-from typing import Any, Callable, Optional, Sequence
+from dataclasses import dataclass, field, replace
+
+from sglang.srt.environ import envs
 
 
 @dataclass
 class WeightCacheGenerationTracker:
-    """Tracks WeightCacheDaemon ``weight_code_digest`` compatibility across warm restarts."""
-
-    active_weight_digest: str
+    active_weight_digest: str = ""
     generation: int = 0
     available: bool = True
+    enabled: bool | None = None
 
-    def decide_reuse(
-        self, *, candidate_weight_digest: str, reload_weights: bool
-    ) -> tuple[bool, int]:
-        """Return ``(reuse_existing_snapshot, effective_generation)``."""
-        if (
-            not self.available
-            or reload_weights
-            or candidate_weight_digest != self.active_weight_digest
-        ):
+    def __post_init__(self):
+        if self.enabled is None:
+            self.enabled = bool(self.active_weight_digest)
+
+    def decide_reuse(self, *, candidate_weight_digest, reload_weights):
+        if not self.enabled:
+            return False, 0
+        reuse = self.available and not reload_weights and candidate_weight_digest == self.active_weight_digest
+        if not reuse:
             self.generation += 1
             self.active_weight_digest = candidate_weight_digest
             self.available = True
-            return (False, self.generation)
-        return (True, self.generation)
+        return reuse, self.generation
 
 
 @dataclass
 class WarmRestartHandles:
-    """Captured launch callables and child handles in the surviving HTTP parent."""
-
-    server_args: Any
-    init_tokenizer_manager_fn: Callable[..., tuple[Any, Any]]
-    run_scheduler_process_fn: Callable[..., Any]
-    run_detokenizer_process_fn: Callable[..., Any]
-    scheduler_result: Any
-    watchdog: Optional[Any] = None
+    server_args: object
+    init_tokenizer_manager_fn: object
+    run_scheduler_process_fn: object
+    run_detokenizer_process_fn: object
+    scheduler_result: object
+    watchdog: object = None
     generation: int = 0
-    weight_tracker: WeightCacheGenerationTracker = field(
-        default_factory=lambda: WeightCacheGenerationTracker(active_weight_digest="")
-    )
+    weight_tracker: WeightCacheGenerationTracker = field(default_factory=WeightCacheGenerationTracker)
 
 
-def terminate_worker_group_simultaneously(
-    pids: Sequence[int],
-    *,
-    kill_fn: Callable[[int, int], None] = os.kill,
-    reap_fn: Optional[Callable[[int], None]] = None,
-) -> list[int]:
-    """Send ``SIGKILL`` to every old worker PID in one tight pass before reaping.
-
-    On TP > 1, killing rank 0 sequentially causes peer TP ranks to observe a
-    broken Gloo/TCPStore socket and invoke ``kill_process_tree(os.getppid())``,
-    which would kill the surviving HTTP parent. Issuing ``SIGKILL`` across all
-    old worker PIDs first prevents any peer rank from running its disconnect handler.
-    """
-    unique_pids: list[int] = []
-    seen: set[int] = set()
-    for pid in pids:
-        if pid > 0 and pid not in seen:
-            seen.add(pid)
-            unique_pids.append(pid)
-
-    for pid in unique_pids:
+def terminate_worker_group_simultaneously(pids, *, kill_fn=os.kill, reap_fn=None):
+    targets = list(dict.fromkeys(pid for pid in pids if pid > 0))
+    for pid in targets:
         try:
             kill_fn(pid, signal.SIGKILL)
-        except OSError:
+        except ProcessLookupError:
             pass
-
-    if reap_fn is not None:
-        for pid in unique_pids:
+    if reap_fn:
+        for pid in targets:
             try:
                 reap_fn(pid)
             except (ChildProcessError, ProcessLookupError):
                 pass
-    return unique_pids
+    return targets
 
 
 class WarmRestartCoordinator:
-    """Executes surviving-HTTP worker respawn and ``ServerStatus.Up`` swapover."""
-
     def __init__(
         self,
-        handles: WarmRestartHandles,
+        handles,
         *,
-        port_args_factory: Callable[[Any], Any],
-        launch_schedulers_fn: Callable[
-            [Any, Any, Callable[..., Any]], tuple[Any, Sequence[Any]]
-        ],
-        launch_detokenizers_fn: Callable[..., tuple[Sequence[Any], Sequence[str]]],
-        watchdog_factory: Callable[[Sequence[Any], Sequence[str]], Any],
-        set_global_state_fn: Callable[[Any, Any, dict[str, Any]], None],
-        server_up_status: Any,
-        refresh_weight_daemon_fn: Optional[Callable[[str, int], None]] = None,
-        rebuild_http_handlers_fn: Optional[Callable[[Any, Any], None]] = None,
-        kill_fn: Callable[[int, int], None] = os.kill,
-        reap_fn: Optional[Callable[[int], None]] = None,
-        on_teardown_state_fn: Optional[Callable[[bool], None]] = None,
-    ) -> None:
-        self._handles = handles
-        self._port_args_factory = port_args_factory
-        self._launch_schedulers_fn = launch_schedulers_fn
-        self._launch_detokenizers_fn = launch_detokenizers_fn
-        self._watchdog_factory = watchdog_factory
-        self._set_global_state_fn = set_global_state_fn
-        self._server_up_status = server_up_status
-        self._refresh_weight_daemon_fn = refresh_weight_daemon_fn
-        self._rebuild_http_handlers_fn = rebuild_http_handlers_fn
-        self._kill_fn = kill_fn
-        self._reap_fn = reap_fn
-        self._on_teardown_state_fn = on_teardown_state_fn
+        port_args_factory,
+        launch_schedulers_fn,
+        launch_detokenizers_fn,
+        watchdog_factory,
+        set_global_state_fn,
+        server_up_status,
+        refresh_weight_daemon_fn=None,
+        kill_fn=os.kill,
+        reap_fn=None,
+        on_teardown_state_fn=None,
+    ):
+        self.group = handles
+        self.ports = port_args_factory
+        self.schedulers = launch_schedulers_fn
+        self.detokenizers = launch_detokenizers_fn
+        self.watchdog = watchdog_factory
+        self.publish = set_global_state_fn
+        self.up = server_up_status
+        self.refresh = refresh_weight_daemon_fn
+        self.kill, self.reap = kill_fn, reap_fn
+        self.guard = on_teardown_state_fn or (lambda _: None)
 
-    @property
-    def generation(self) -> int:
-        return self._handles.generation
+    def stop(self):
+        h = self.group
+        if h.watchdog:
+            h.watchdog.stop()
+            h.watchdog = None
+        group = h.scheduler_result
+        pids = list(group.all_child_pids)
+        pids.extend(p.pid for p in (*group.scheduler_procs, *getattr(group, "detokenizer_procs", ())))
+        return terminate_worker_group_simultaneously(pids, kill_fn=self.kill, reap_fn=self.reap)
 
-    def collect_old_worker_pids(self) -> list[int]:
-        sched_res = self._handles.scheduler_result
-        pids = list(getattr(sched_res, "all_child_pids", []) or [])
-        for proc in getattr(sched_res, "scheduler_procs", []) or []:
-            proc_pid = getattr(proc, "pid", 0) or 0
-            if proc_pid > 0 and proc_pid not in pids:
-                pids.append(proc_pid)
-        return pids
-
-    def _terminate_with_guard(self, pids: Sequence[int]) -> list[int]:
-        if self._on_teardown_state_fn is not None:
-            self._on_teardown_state_fn(True)
-        try:
-            return terminate_worker_group_simultaneously(
-                pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
-            )
-        finally:
-            if self._on_teardown_state_fn is not None:
-                self._on_teardown_state_fn(False)
+    def _spawn(self, deadline):
+        h = self.group
+        args = h.server_args
+        ports = self.ports(args)
+        group, schedulers = self.schedulers(args, ports, h.run_scheduler_process_fn)
+        h.scheduler_result = group
+        detok, names = self.detokenizers(
+            server_args=args, port_args=ports, run_detokenizer_process_func=h.run_detokenizer_process_fn
+        )
+        group.detokenizer_procs = list(detok)
+        group.all_child_pids.extend(p.pid for p in detok)
+        tm, template = h.init_tokenizer_manager_fn(args, ports)
+        group.wait_for_ready(**({"deadline": deadline} if deadline else {}))
+        info = group.scheduler_infos[0]
+        tm.max_req_input_len = info["max_req_input_len"]
+        if "max_req_len" in info:
+            tm.max_req_len = info["max_req_len"]
+        labels = [f"scheduler_{i}" for i in range(len(schedulers))]
+        h.watchdog = self.watchdog([*schedulers, *detok], labels + list(names))
+        h.watchdog.start()
+        tm._subprocess_watchdog = h.watchdog
+        tm.server_status = self.up
+        self.publish(tm, template, info)
 
     def warm_restart(
         self,
         *,
-        tree_digest: str,
-        weight_digest: str,
-        forward_digest: str,
-        reload_weights: bool,
-        invalidate_graph_archive: bool,
-        deadline: Optional[float] = None,
-    ) -> dict[str, Any]:
-        """Stop watchdog, SIGKILL old worker group simultaneously, respawn from updated
-        ``SourceTree``, swap global ``TokenizerManager`` with ``ServerStatus.Up``, and re-arm watchdog."""
-        tracker = self._handles.weight_tracker
-        # decide_reuse advances the generation on a cache miss, so preview on a copy.
-        reuse_wc, wc_gen = replace(tracker).decide_reuse(
-            candidate_weight_digest=weight_digest,
-            reload_weights=reload_weights,
+        tree_digest,
+        weight_digest,
+        forward_digest,
+        reload_weights,
+        invalidate_graph_archive,
+        deadline=None,
+        ready=None,
+    ):
+        h = self.group
+        tracker = replace(h.weight_tracker)
+        reuse, gen = tracker.decide_reuse(
+            candidate_weight_digest=weight_digest, reload_weights=reload_weights
         )
-        refresh = self._refresh_weight_daemon_fn
-        if not reuse_wc and refresh is None:
-            if tracker.active_weight_digest or not tracker.available:
-                err = RuntimeError(
-                    "WeightCacheDaemon refresh requires refresh_weight_daemon_fn"
-                )
-                err.preflight_only = True  # type: ignore[attr-defined]
-                raise err
-            wc_gen = tracker.generation  # No daemon attached.
-
-        if self._handles.watchdog is not None:
-            self._handles.watchdog.stop()
-
-        old_pids = self.collect_old_worker_pids()
-        killed_pids = self._terminate_with_guard(old_pids)
-
-        # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
-        next_gen = self._handles.generation + 1
-        os.environ["SGLANG_LIVE_UPDATE_GEN"] = str(next_gen)
-        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
-        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
-        if not reuse_wc and refresh is not None:
-            # Mark daemon unavailable before tearing down the old daemon so recovery
-            # after a mid-refresh failure always rebuilds instead of reusing a dead daemon.
-            tracker.available = False
-            tracker.active_weight_digest = ""
-            refresh(weight_digest, wc_gen)
-            tracker.active_weight_digest = weight_digest
-            tracker.generation = wc_gen
-            tracker.available = True
-
-        sargs = self._handles.server_args
-        new_port_args = self._port_args_factory(sargs)
-        sched_res, sched_procs = self._launch_schedulers_fn(
-            sargs, new_port_args, self._handles.run_scheduler_process_fn
-        )
-        # Track the replacement scheduler immediately so even a detokenizer-launch error
-        # cleans up the newly launched scheduler PIDs rather than targeting old PIDs twice!
-        self._handles.scheduler_result = sched_res
-        self._handles.generation = next_gen
-
-        detok_procs, detok_names = self._launch_detokenizers_fn(
-            server_args=sargs,
-            port_args=new_port_args,
-            run_detokenizer_process_func=self._handles.run_detokenizer_process_fn,
-        )
-        sched_res.detokenizer_procs = list(detok_procs)
-        for dp in detok_procs:
-            dp_pid = getattr(dp, "pid", 0) or 0
-            if dp_pid > 0:
-                sched_res.all_child_pids.append(dp_pid)
-
-        new_tm, new_tpl = self._handles.init_tokenizer_manager_fn(sargs, new_port_args)
-        wait_fn = sched_res.wait_for_ready
+        if tracker.enabled and not reuse and not self.refresh:
+            exc = RuntimeError("No WeightCacheDaemon refresh callback")
+            exc.preflight_only = True
+            raise exc
+        self.guard(True)
         try:
-            sig = inspect.signature(wait_fn)
-            accepts_deadline = "deadline" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            accepts_deadline = False
-        try:
-            if deadline is not None and accepts_deadline:
-                wait_fn(deadline=deadline)
-            else:
-                wait_fn()
-        except TimeoutError:
-            self._terminate_with_guard(self.collect_old_worker_pids())
+            killed = self.stop()
+            h.generation += 1
+            envs.SGLANG_LIVE_UPDATE_GEN.set(h.generation)
+            envs.SGLANG_LIVE_UPDATE_WEIGHT_GEN.set(f"daemon:{gen}" if tracker.enabled else "")
+            if tracker.enabled and not reuse:
+                h.weight_tracker.available = False
+                self.refresh(weight_digest, gen)
+                h.weight_tracker = tracker
+            self._spawn(deadline)
+            if ready:
+                ready()
+        except BaseException:
+            self.stop()
             raise
-        sched_info = sched_res.scheduler_infos[0]
-        if "max_req_len" in sched_info:
-            new_tm.max_req_len = sched_info["max_req_len"]
-        new_tm.max_req_input_len = sched_info["max_req_input_len"]
-
-        all_procs = list(sched_procs) + list(detok_procs)
-        all_names = [f"scheduler_{i}" for i in range(len(sched_procs))] + list(
-            detok_names
-        )
-        new_wd = self._watchdog_factory(all_procs, all_names)
-        new_wd.start()
-        new_tm._subprocess_watchdog = new_wd
-        self._handles.watchdog = new_wd
-
-        # Rebuild HTTP app.state serving handlers (e.g. openai_serving_chat) bound to the new
-        # TokenizerManager BEFORE publishing ServerStatus.Up so no handler retains the dead manager!
-        if self._rebuild_http_handlers_fn is not None:
-            self._rebuild_http_handlers_fn(new_tm, new_tpl)
-
-        new_tm.server_status = self._server_up_status
-        self._set_global_state_fn(new_tm, new_tpl, sched_res.scheduler_infos[0])
+        finally:
+            self.guard(False)
         return {
-            "generation": self._handles.generation,
+            "generation": h.generation,
             "tree_digest": tree_digest,
             "weight_digest": weight_digest,
             "forward_digest": forward_digest,
-            "reused_weight_cache": reuse_wc,
-            "weight_cache_generation": wc_gen,
-            "invalidated_graph_archive": invalidate_graph_archive,
-            "killed_pids": killed_pids,
+            "reused_weight_cache": reuse,
+            "weight_cache_generation": gen,
+            "killed_pids": killed,
         }

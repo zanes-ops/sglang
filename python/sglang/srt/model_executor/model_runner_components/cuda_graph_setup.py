@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import functools
 import gc
 import hashlib
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -20,6 +20,9 @@ from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.live_update.cuda_graph.registry import (
+    registered as live_update_registered,
+)
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -37,6 +40,8 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
+    BaseCudaGraphRunner,
+    BaseRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -58,7 +63,6 @@ from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 logger = logging.getLogger(__name__)
 _deep_gemm_layout_memory_budget_initialized = False
@@ -96,20 +100,33 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
+@runtime_checkable
+class _DeclaresDenseGraphLayers(Protocol):
+    hybrid_prefill_graph_dense_layers: frozenset[int]
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers: Collection[int] = (),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -426,6 +443,30 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
+def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
+    """Free the captured graphs of every graph runner in ``runners``, once each,
+    and return how many were freed. Eager and CPU runners hold none; anything
+    else is reported, not skipped silently."""
+    graph_runners: dict[int, BaseCudaGraphRunner] = {}
+    for runner in runners:
+        if isinstance(runner, BaseCudaGraphRunner):
+            graph_runners[id(runner)] = runner
+        elif runner is not None and not isinstance(
+            runner, (BaseRunner, CPUGraphRunner)
+        ):
+            logger.warning(
+                "Not releasing graphs held by %s: not a graph runner",
+                type(runner).__name__,
+            )
+    if not graph_runners:
+        return 0
+    current_platform.synchronize()
+    for runner in graph_runners.values():
+        runner.backend.cleanup()
+    current_platform.synchronize()
+    return len(graph_runners)
+
+
 def drop_elastic_cuda_graph_state(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
@@ -435,30 +476,7 @@ def drop_elastic_cuda_graph_state(
     current_platform.empty_cache()
 
 
-def _live_update_registered(tag: str):
-    """Lightweight conditional capture registration; avoids importing cuda_graph when disabled."""
-
-    def deco(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            if not envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get():
-                return fn(*args, **kwargs)
-            from sglang.srt.live_update.cuda_graph.registry import (
-                enabled,
-                get_registry,
-            )
-
-            if not enabled():
-                return fn(*args, **kwargs)
-            with get_registry().scope(tag):
-                return fn(*args, **kwargs)
-
-        return wrapper
-
-    return deco
-
-
-@_live_update_registered("graphs")
+@live_update_registered("graphs")
 def capture_cuda_graphs(
     *,
     model_runner: ModelRunner,
@@ -543,7 +561,7 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
-@_live_update_registered("prefill")
+@live_update_registered("prefill")
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -762,6 +780,11 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=(
+                layer_model.hybrid_prefill_graph_dense_layers
+                if isinstance(layer_model, _DeclaresDenseGraphLayers)
+                else ()
+            ),
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,
@@ -808,7 +831,7 @@ def capture_prefill_graph(
     return result(prefill_runner, mem_usage, capture_time)
 
 
-@_live_update_registered("decode")
+@live_update_registered("decode")
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:

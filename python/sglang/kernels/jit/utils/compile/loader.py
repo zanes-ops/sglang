@@ -181,6 +181,12 @@ def load_jit(
 
     # Generated once and threaded through: the cache key is taken over this
     # exact text, and this exact text is what gets compiled.
+    if _LOAD_HOOK is None and envs.SGLANG_LIVE_UPDATE_RECORD_DIR.get():
+        from sglang.srt.live_update.cuda_jit_adapter import (
+            install_cuda_jit_provenance_hook,
+        )
+
+        install_cuda_jit_provenance_hook()
     build_file = ninja.generate(spec)
 
     build_key = cache.compute_build_key(spec, build_file=build_file)

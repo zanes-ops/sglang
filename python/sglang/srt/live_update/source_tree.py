@@ -1,9 +1,4 @@
-"""The engine-owned copy of the sglang source tree (Part 1.2, 2.3, 2.4).
-
-With ``--enable-live-update`` the engine imports from its own copy, never from
-the files being edited: an edit reaches the engine only through a transaction,
-and a warm restart starts the ranks from the tree the engine committed.
-"""
+"""Engine-owned source, atomic writes and a read-only, digest-pinned planning view."""
 
 from __future__ import annotations
 
@@ -11,659 +6,567 @@ import ast
 import hashlib
 import importlib
 import os
+import posixpath
+import re
 import shutil
 import tempfile
-from pathlib import Path, PurePosixPath
-from typing import Iterable, Mapping, Optional
+import weakref
+from collections import OrderedDict, defaultdict
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from importlib.util import resolve_name
+from pathlib import Path
+from types import MappingProxyType
 
-_IGNORED_DIR_NAMES: frozenset[str] = frozenset(
-    {
-        "__pycache__",
-        ".git",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        "build",
-        "dist",
-    }
-)
-_IGNORED_SUFFIXES = (".pyc", ".pyo", ".pyd")
-
-WEIGHT_BOUNDARY_PREFIXES: tuple[str, ...] = (
+# Each distinct edit can retain a whole source file or its parsed facts.
+EDIT_CACHE_SIZE = 128
+IGNORED = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "build",
+    "dist",
+}
+BYTECODE = (".pyc", ".pyo")
+WEIGHT_BOUNDARY_PREFIXES = (
     "srt/configs/",
-    "srt/layers/quantization/",
-    "srt/model_loader/",
     "srt/models/",
+    "srt/model_loader/",
     "srt/weight_cache/",
+    "srt/layers/quantization/",
+    "srt/layers/moe/utils.py",
+    "srt/layers/modelopt_utils.py",
+    "srt/layers/communication/kda_dwdp/",
+    "srt/hf_transformers/config.py",
+    "srt/model_executor/weight_checker.py",
+    "srt/lora/",
+    "srt/layers/moe/paged_experts/",
+    "srt/layers/offloader.py",
+    "srt/layers/ple_host_table.py",
+    "srt/model_executor/model_runner_components/weight_",
+    "kernels/ops/quantization/",
 )
-FORWARD_BOUNDARY_PREFIXES: tuple[str, ...] = (
-    "kernels/",
-    "srt/",
-)
+WEIGHT_PRODUCER_PREFIXES = tuple(p for p in WEIGHT_BOUNDARY_PREFIXES if p != "srt/models/")
+FORWARD_BOUNDARY_PREFIXES = ("srt/", "kernels/")
 
 
 class InvalidSourcePathError(ValueError):
-    """Path is empty, absolute, traverses ``..``, or crosses a symlink."""
+    """Not a canonical package file."""
 
 
 class StaleTreeError(RuntimeError):
-    """The tree digest no longer matches the caller's ``base_digest``."""
+    """Source changed since the transaction began."""
+
+
+class SourceRollbackFailedError(RuntimeError):
+    """Partial publication followed by a failed restore."""
+
+
+def _ignored(name):
+    return name in IGNORED or name.startswith(".live_update_") or name.endswith(BYTECODE)
 
 
 def validate_rel_path(path: str) -> str:
-    """Validate and normalize a relative POSIX path inside ``SourceTree.root``."""
-    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path:
-        raise InvalidSourcePathError(f"Invalid source path: {path!r}")
-    if path.startswith("/") or path.endswith("/"):
-        raise InvalidSourcePathError(
-            f"Path must be relative to root without leading/trailing '/': {path!r}"
-        )
-    parts = path.split("/")
-    if any(
-        not p
-        or p in (".", "..")
-        or p in _IGNORED_DIR_NAMES
-        or p.startswith(".live_update_")
-        for p in parts
+    if (
+        not isinstance(path, str)
+        or any(c in path for c in ("\0", "\\", ":"))
+        or any(p in ("", ".", "..") or _ignored(p) for p in path.split("/"))
     ):
-        raise InvalidSourcePathError(f"Disallowed path segment in {path!r}")
-    norm = PurePosixPath(*parts).as_posix()
-    if norm.endswith(_IGNORED_SUFFIXES):
-        raise InvalidSourcePathError(f"Bytecode artifact path refused: {path!r}")
-    return norm
+        raise InvalidSourcePathError(f"Invalid source path {path!r}")
+    return path
 
 
-def _strip_docstrings(node: ast.AST) -> None:
-    """Remove docstrings in place while preserving every executable AST node."""
-    for sub in ast.walk(node):
-        if isinstance(
-            sub, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-        ):
-            if (
-                sub.body
-                and isinstance(sub.body[0], ast.Expr)
-                and isinstance(sub.body[0].value, ast.Constant)
-                and isinstance(sub.body[0].value.value, str)
-            ):
-                sub.body = sub.body[1:] or [ast.Pass()]
+def _bytes(value):
+    return value.encode("utf-8", "surrogateescape") if isinstance(value, str) else value
 
 
-def _normalized_python_digest(raw: bytes) -> bytes:
+def _encode(files):
+    return {p: _bytes(v) for p, v in files.items()}
+
+
+def _digest(domain, hashes):
+    h = hashlib.sha256(domain)
+    for name, sig in sorted(hashes.items()):
+        h.update(os.fsencode(name) + b"\0" + sig)
+    return h.hexdigest()
+
+
+def _module(path):
+    return "sglang." + path[:-3].replace("/", ".").removesuffix(".__init__")
+
+
+def _absolute(path, module):
+    if not module.startswith("."):
+        return module
+    base = _module(path)
     try:
-        tree = ast.parse(raw.decode("utf-8"))
-    except (UnicodeDecodeError, SyntaxError):
-        return b"raw:" + hashlib.sha256(raw).digest()
-    _strip_docstrings(tree)
-    dumped = ast.dump(tree, include_attributes=False).encode("utf-8")
-    return b"ast:" + hashlib.sha256(dumped).digest()
+        return resolve_name(module, base if path.endswith("/__init__.py") else base.rpartition(".")[0])
+    except ImportError:
+        return ""
 
 
-def _copy_independent_file(src: str, dst: str) -> None:
-    """Copy a regular file (dereferencing internal symlinks, never hardlinking)."""
-    with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
-        shutil.copyfileobj(fsrc, fdst)
-    shutil.copymode(src, dst)
+NATIVE = (".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc")
 
 
-def _link_or_copy(src: str, dst: str) -> None:
-    """Fast hardlink clone reserved strictly for private staging copies."""
-    try:
-        os.link(src, dst, follow_symlinks=True)
-    except OSError:
-        _copy_independent_file(src, dst)
+def native_paths(path, name):
+    """Resolve quoted relative includes and the JIT compiler's search roots."""
+    for root in (
+        posixpath.dirname(path),
+        "kernels/jit/include",
+        "kernels/jit/csrc",
+        "kernels/jit",
+        "",
+    ):
+        yield posixpath.normpath(posixpath.join(root, name))
 
 
-def _remove_tree_files(target_dir: Path) -> None:
-    """Remove a staging directory created by ``SourceTree.stage``."""
-    if not target_dir.exists():
+def import_bindings(node):
+    if isinstance(node, ast.ImportFrom):
+        module = "." * node.level + (node.module or "")
+        for a in node.names:
+            yield a.asname or a.name, module, a.name
+    elif isinstance(node, ast.Import):
+        for a in node.names:
+            yield a.asname or a.name.partition(".")[0], a.name, None
+
+
+# The index supplies candidates only. Resolve the actual use in the AST on demand.
+_IMPORT = re.compile(rb"\b(?:from[ \t]+([.\w]+)[ \t]+)?import\b[ \t]*(\([^)]*\)|[^\n#;]+)")
+_SOURCE = re.compile(rb"""['"]([^'"\n]*\.(?:cuh?|h|hpp|cpp|cc))['"]""")
+_ENV = re.compile(rb"""[.'"]([A-Z][A-Z0-9_]+)\b""")
+
+
+def native_keys(path, literal):
+    if "{" in literal:
+        directory = literal.partition("{")[0].rpartition("/")[0]
+        yield from ("dir:" + d for d in native_paths(path, directory))
+    elif "/" not in literal:
+        yield "file:" + literal
+    else:
+        yield from native_paths(path, literal)
+
+
+def _imports(path, data):
+    if path.endswith(NATIVE) and not path.startswith("kernels/aot/"):
+        for raw in re.findall(rb'(?m)^\s*#\s*include\s*[<"]([^>"]+)[>"]', data):
+            yield from native_paths(path, os.fsdecode(raw))
+    if not path.endswith(".py"):
         return
-    for cur, dirs, files in os.walk(target_dir, topdown=False, followlinks=False):
-        cur_p = Path(cur)
-        for fname in files:
-            (cur_p / fname).unlink(missing_ok=True)
-        for dname in dirs:
-            dp = cur_p / dname
-            if dp.is_symlink():
-                dp.unlink(missing_ok=True)
-            else:
-                dp.rmdir()
-    target_dir.rmdir()
+    if b"import" in data:
+        flat = data.replace(b"\\\r\n", b" ").replace(b"\\\n", b" ")
+        for src, items in _IMPORT.findall(flat):
+            if items.startswith(b"("):
+                items = re.sub(rb"#[^\n]*", b"", items[1:-1])
+            prefix = _absolute(path, os.fsdecode(src)) + "." if src else ""
+            for part in items.split(b","):
+                if token := part.split():
+                    yield prefix + os.fsdecode(token[0])
+    if b".cu" in data or b".h" in data or b".cc" in data or b".cpp" in data:
+        for raw in _SOURCE.findall(data):
+            yield from native_keys(path, os.fsdecode(raw))
+    for name in _ENV.findall(data):
+        yield "env:" + name.decode("ascii")
 
 
-class _StagedIndexOverlay:
-    """Share unchanged parent-file parse facts while isolating candidate-only writes."""
-
-    __slots__ = ("_parent", "_shared_keys", "_local")
-
-    def __init__(
-        self, parent: dict[str, tuple[bytes, object]], shared_keys: frozenset[str]
-    ) -> None:
-        self._parent = parent
-        self._shared_keys = shared_keys
-        self._local: dict[str, tuple[bytes, object]] = {}
-
-    def get(self, key: str, default=None):
-        if key in self._local:
-            return self._local[key]
-        if key in self._shared_keys:
-            return self._parent.get(key, default)
-        return default
-
-    def __setitem__(self, key: str, value: tuple[bytes, object]) -> None:
-        if key in self._shared_keys:
-            self._parent[key] = value
-        else:
-            self._local[key] = value
-
-    def pop(self, key: str, default=None):
-        return self._local.pop(key, default)
+def _reverse_imports(cache):
+    importers = defaultdict(set)
+    for path, (_, _, targets) in cache.items():
+        for target in targets:
+            importers[target].add(path)
+    return MappingProxyType({k: frozenset(v) for k, v in importers.items()})
 
 
-# One signature per path: (stat_key, raw_sha, optional_sem_sig).
-# sem_sig is computed lazily for weight/forward digests and reused whenever
-# raw_sha matches, so os.link()/os.unlink() ctime bumps during staging never
-# re-trigger AST parsing across unchanged files while st_ctime_ns still catches
-# same-mtime same-size in-place overwrites.
-_SignatureCache = dict[str, tuple[tuple[int, int, int, int], bytes, bytes | None]]
+class _SourceTreeWatch:
+    """Local writes, watch loss and queue overflow all invalidate the index."""
+
+    def __init__(self):
+        self._poll = None
+        try:
+            import ctypes
+            import select
+
+            libc = ctypes.CDLL(None)
+            self._add = libc.inotify_add_watch
+            self._fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            if self._fd >= 0:
+                weakref.finalize(self, os.close, self._fd)
+                self._poll = select.poll()
+                self._poll.register(self._fd, select.POLLIN)
+        except (AttributeError, ImportError, OSError):
+            self._poll = None  # Rescan when notifications are unavailable.
+
+    def add(self, directory):
+        # Linux inotify: modify, attrib, close-write, moves, creates, deletes.
+        mask = 0x002 | 0x004 | 0x008 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
+        if self._poll is not None and self._add(self._fd, os.fsencode(directory), mask) < 0:
+            self._poll = None
+
+    def unchanged(self):
+        return self._poll is not None and not self._poll.poll(0)
 
 
-_TREE_DOMAIN = b"sglang-source-tree-v1\n"
-_WEIGHT_DOMAIN = b"sglang-weight-boundary-v1\n"
-_FORWARD_DOMAIN = b"sglang-forward-boundary-v1\n"
+def strip_docstrings(tree):
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and ast.get_docstring(node, clean=False) is not None
+        ):
+            del node.body[0]
 
 
-class _PlanView:
-    """One read-only candidate for the built-in planner. No filesystem to publish."""
-
-    def __init__(
-        self, tree: SourceTree, changes: dict[str, bytes], base_digest: str
-    ) -> None:
-        self.base_root = tree._root
-        self.files: dict[str, tuple[bytes, Path | bytes]] = {}
-        live = hashlib.sha256(_TREE_DOMAIN)
-        target = live.copy()
-        weights = hashlib.sha256(_WEIGHT_DOMAIN)
-        forward = hashlib.sha256(_FORWARD_DOMAIN)
-        for rel, fp in tree._iter_tracked_files():
-            is_weight = rel.startswith(WEIGHT_BOUNDARY_PREFIXES)
-            is_forward = rel.startswith(FORWARD_BOUNDARY_PREFIXES)
-            need_sem = is_weight or is_forward
-            size, sha, sem = tree._file_signatures(rel, fp, need_sem=need_sem)
-            _add_file(live, rel, size, sha)
-            data = changes.get(rel)
-            if data is not None:
-                size, sha = len(data), hashlib.sha256(data).digest()
-                if need_sem:
-                    sem = _semantic_signature(rel, data, sha)
-            _add_file(target, rel, size, sha)
-            if is_weight:
-                _add_boundary(weights, rel, sem)
-            if is_forward:
-                _add_boundary(forward, rel, sem)
-            self.files[rel] = (sha, data if data is not None else fp)
-
-        current = live.hexdigest()
-        if current != base_digest or not changes.keys() <= self.files.keys():
-            raise StaleTreeError(
-                f"stale base_digest {base_digest!r} or missing file; current {current!r}"
-            )
-        self.file_cache = _StagedIndexOverlay(
-            tree._file_index_cache, frozenset(self.files.keys() - changes.keys())
-        )
-        self._digest = target.hexdigest()
-        self._weights = weights.hexdigest()
-        self._forward = forward.hexdigest()
-
-    def digest(self) -> str:
-        return self._digest
-
-    def weight_digest(self) -> str:
-        return self._weights
-
-    def forward_digest(self) -> str:
-        return self._forward
-
-    def discard_staged(self) -> None:
-        self.files.clear()
-
-
-def _semantic_signature(rel: str, data: bytes, raw_sha: bytes) -> bytes:
-    if rel.endswith(".py"):
-        return _normalized_python_digest(data)
-    return b"bin:" + raw_sha
-
-
-def _add_file(h, rel: str, size: int, sha: bytes) -> None:
-    h.update(f"{len(rel)}:{rel}:{size}:".encode())
-    h.update(sha)
-    h.update(b"\n")
-
-
-def _add_boundary(h, rel: str, sem: bytes | None) -> None:
-    assert sem is not None
-    h.update(f"{len(rel)}:{rel}:".encode())
-    h.update(sem)
-    h.update(b"\n")
+def _semantic(data):
+    try:
+        tree = ast.parse(data)
+    except (ValueError, SyntaxError, UnicodeError):
+        return hashlib.sha256(data).digest()
+    strip_docstrings(tree)
+    return hashlib.sha256(ast.dump(tree).encode()).digest()
 
 
 class SourceTree:
-    def __init__(
-        self,
-        root: str,
-        *,
-        _is_staged: bool = False,
-        _sig_cache: Optional[_SignatureCache] = None,
-    ):
-        # The engine's copy of the sglang package directory.
-        root_path = Path(root)
-        if root_path.is_symlink():
-            raise InvalidSourcePathError(
-                f"SourceTree root cannot be a symlink: {root!r}"
-            )
-        self._root = root_path.resolve()
+    def __init__(self, root: str):
+        if Path(root).is_symlink():
+            raise InvalidSourcePathError(root)
+        self._root = Path(root).resolve()
         self.root = str(self._root)
-        self._is_staged = _is_staged
-        # Reuse content-checked parse results across disposable staging trees.
-        # Only one entry per relative path. Plan builds fresh reverse edges.
-        self._file_index_cache: dict[str, tuple[bytes, object]] = {}
-        self._sig_cache: _SignatureCache = (
-            dict(_sig_cache) if _sig_cache is not None else {}
-        )
-
-    @classmethod
-    def _clone_tree(
-        cls,
-        src_root: Path,
-        dst_root: Path,
-        *,
-        use_hardlinks: bool,
-        is_staged: bool = False,
-        sig_cache: Optional[_SignatureCache] = None,
-    ) -> SourceTree:
-        src = src_root.resolve()
-        if dst_root.exists() and any(dst_root.iterdir()):
-            raise FileExistsError(
-                f"Destination source tree already non-empty: {dst_root}"
-            )
-
-        def _ignore(_dir: str, names: list[str]) -> set[str]:
-            ignored: set[str] = set()
-            cur = Path(_dir)
-            for name in names:
-                if (
-                    name in _IGNORED_DIR_NAMES
-                    or name.startswith(".live_update_")
-                    or name.endswith(_IGNORED_SUFFIXES)
-                ):
-                    ignored.add(name)
-                    continue
-                cand = cur / name
-                if cand.is_symlink():
-                    try:
-                        resolved = cand.resolve(strict=True)
-                        resolved.relative_to(src)
-                        if resolved.is_dir():
-                            ignored.add(name)
-                    except (OSError, ValueError):
-                        ignored.add(name)
-            return ignored
-
-        copy_fn = _link_or_copy if use_hardlinks else _copy_independent_file
-        shutil.copytree(
-            src,
-            dst_root,
-            symlinks=False,
-            ignore=_ignore,
-            dirs_exist_ok=True,
-            copy_function=copy_fn,
-        )
-        return cls(str(dst_root), _is_staged=is_staged, _sig_cache=sig_cache)
+        self._cache = {}
+        self._manifest = None
+        self._semantic_cache = OrderedDict()
+        self._importers = None
+        self._watch = None
+        self._analyses = OrderedDict()
+        self._edit_analyses = OrderedDict()
+        self._last_patch = None
+        self._scratch = None
+        self._origin = None
+        self._base = None
+        self._origin_digest = None
+        self._expected = None
+        self._patch = {}
+        self._discarded = False
 
     @classmethod
     def copy_from(cls, package_root: str | Path, dest_root: str | Path) -> SourceTree:
-        """Populate an independent ``dest_root`` copy from ``package_root``.
+        src = Path(package_root).resolve()
+        dst = cls(str(dest_root))
+        if dst._root.is_relative_to(src) or (dst._root.exists() and any(dst._root.iterdir())):
+            raise FileExistsError(dst.root)
 
-        Always copies regular file bytes (dereferencing in-repo symlinks and
-        never hardlinking ``package_root``), so in-place saves in the developer
-        checkout cannot alter the engine's tree outside a transaction.
-        """
-        return cls._clone_tree(Path(package_root), Path(dest_root), use_hardlinks=False)
+        def ignore(directory, names):
+            for name in names:
+                p = Path(directory, name)
+                if _ignored(name) or (
+                    p.is_symlink() and not (p.resolve().is_relative_to(src) and p.is_file())
+                ):
+                    yield name
 
-    def _checked_target(self, rel_path: str) -> tuple[str, Path]:
-        norm = validate_rel_path(rel_path)
-        cur = self._root
-        for part in norm.split("/"):
-            cur = cur / part
-            if os.path.islink(cur):
-                raise InvalidSourcePathError(
-                    f"Symlink refused inside source tree: {rel_path!r}"
-                )
-        resolved_parent = cur.parent.resolve()
-        if not resolved_parent.is_relative_to(self._root):
-            raise InvalidSourcePathError(f"Path escapes source tree root: {rel_path!r}")
-        return norm, cur
+        shutil.copytree(src, dst.root, ignore=lambda d, n: set(ignore(d, n)), dirs_exist_ok=True)
+        return dst
 
-    def _iter_tracked_files(self) -> Iterable[tuple[str, Path]]:
-        if not self._root.is_dir():
-            raise FileNotFoundError(f"SourceTree root does not exist: {self.root}")
-        entries: list[tuple[str, Path]] = []
-        # Keep the directory-entry type information until after filtering. Calling
-        # Path.is_symlink() and relative_to() for every file dominated hot scans.
-        todo = [(str(self._root), "")]
-        while todo:
-            directory, prefix = todo.pop()
-            with os.scandir(directory) as it:
-                for entry in it:
-                    name = entry.name
-                    if name.startswith(".live_update_"):
+    def _target(self, path):
+        if self._discarded:
+            raise RuntimeError("Discarded candidate")
+        target = self._root
+        for part in validate_rel_path(path).split("/"):
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise InvalidSourcePathError(path)
+            target /= part
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise InvalidSourcePathError(path)
+        return target
+
+    def _scan(self):
+        # Publish the watch only after a successful walk. A rejected symlink
+        # or failed read must not make an older index appear current again.
+        self._watch = None
+        if self._discarded or not self._root.is_dir() or self._root.is_symlink():
+            raise InvalidSourcePathError(self.root)
+        watch = _SourceTreeWatch()
+        stack = [(self.root, "")]
+        while stack:
+            directory, prefix = stack.pop()
+            watch.add(directory)
+            with os.scandir(directory) as entries:
+                for e in entries:
+                    if _ignored(e.name):
                         continue
-                    rel = prefix + name
-                    if entry.is_dir():
-                        if name not in _IGNORED_DIR_NAMES and not entry.is_symlink():
-                            todo.append((entry.path, rel + "/"))
-                    elif not name.endswith(_IGNORED_SUFFIXES):
-                        if entry.is_symlink():
-                            raise InvalidSourcePathError(
-                                f"Symlink found inside source tree: {entry.path}"
-                            )
-                        entries.append((rel, Path(entry.path)))
-        entries.sort(key=lambda item: item[0])
-        return entries
+                    rel = prefix + e.name
+                    if e.is_symlink():
+                        raise InvalidSourcePathError(rel)
+                    if e.is_dir():
+                        stack.append((e.path, rel + "/"))
+                    elif e.is_file():
+                        yield validate_rel_path(rel), e
+                    else:
+                        raise InvalidSourcePathError(rel)
+        self._watch = watch
 
-    def _file_signatures(
-        self, rel: str, fp: Path, *, need_sem: bool = False
-    ) -> tuple[int, bytes, Optional[bytes]]:
-        st = fp.stat()
-        key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        cached = self._sig_cache.get(rel)
-        if (
-            cached is not None
-            and cached[0] == key
-            and (not need_sem or cached[2] is not None)
-        ):
-            return st.st_size, cached[1], cached[2]
-        data = fp.read_bytes()
-        raw_sha = hashlib.sha256(data).digest()
-        sem_sig: Optional[bytes] = (
-            cached[2] if cached is not None and cached[1] == raw_sha else None
-        )
-        if need_sem and sem_sig is None:
-            sem_sig = _semantic_signature(rel, data, raw_sha)
-        self._sig_cache[rel] = (key, raw_sha, sem_sig)
-        return len(data), raw_sha, sem_sig
+    def _index_file(self, entry):
+        path, e = entry
+        st = e.stat(follow_symlinks=False)
+        stamp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        cached = self._cache.get(path)
+        if cached and cached[0] == stamp:
+            return path, cached
+        data = Path(e.path).read_bytes()
+        return path, (stamp, hashlib.sha256(data).digest(), frozenset(_imports(path, data)))
+
+    def _index(self):
+        files = list(self._scan())
+        if len(files) < 512:
+            return dict(map(self._index_file, files))
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            return dict(executor.map(self._index_file, files))
+
+    def manifest(self) -> tuple[str, dict[str, bytes]]:
+        """Cache bytes by inode, size and both timestamps. Never trust mtime alone."""
+        hashes = {}
+        if self._base is not None:
+            self.verify_staged()
+            # The overlay is immutable. Check the base on every read, even on hits.
+            if self._manifest is not None:
+                return self._manifest[0], self._manifest[1].copy()
+            hashes = self._expected.copy()
+            for path, data in self._patch.items():
+                if data is None:
+                    hashes.pop(path, None)
+                else:
+                    hashes[path] = hashlib.sha256(data).digest()
+        else:
+            try:
+                index = self._index()
+            except BaseException:
+                self._watch = None
+                raise
+            if self._importers is None or index != self._cache:
+                self._importers = _reverse_imports(index)
+            self._cache = index
+            hashes = {path: value[1] for path, value in index.items()}
+        self._manifest = _digest(b"tree", hashes), hashes
+        return self._manifest[0], hashes.copy()
+
+    def _current(self):
+        # The engine owns the directory. Re-scan on any local write, watch
+        # failure or queue overflow. Write preflight uses this same fast path.
+        if self._importers is None or not self._watch or not self._watch.unchanged():
+            self.manifest()
+        return self._manifest
+
+    def base_importers(self):
+        base = self._base or self
+        base._current()
+        return base._importers
+
+    def dependency_analysis(self, path, analyze, source=None):
+        """Share only content-derived facts, never path resolution or plan state."""
+        base = self._base or self
+        sig = base._cache[path][1] if source is None else hashlib.sha256(_bytes(source)).digest()
+        owner = self._origin or self
+        cache = owner._analyses if source is None else owner._edit_analyses
+        if sig in cache:
+            cache.move_to_end(sig)
+            return cache[sig]
+        if source is None:
+            data = self.read_bytes(path)
+            if data is None or hashlib.sha256(data).digest() != sig:
+                base._importers = None
+                raise StaleTreeError(path)
+            source = data.decode("utf-8")
+        cache[sig] = result = analyze(source)
+        # Revisions of the edited files must not evict the shared importers.
+        if len(cache) > (2048 if source is None else EDIT_CACHE_SIZE):
+            cache.popitem(last=False)
+        return result
 
     def digest(self) -> str:
-        """Content digest of the tree; a commit names the digest it is based on."""
-        h = hashlib.sha256(_TREE_DOMAIN)
-        for rel, fp in self._iter_tracked_files():
-            size, raw_sha, _ = self._file_signatures(rel, fp, need_sem=False)
-            _add_file(h, rel, size, raw_sha)
-        return h.hexdigest()
+        return self.manifest()[0]
+
+    def _boundary(self, domain, prefixes):
+        hashes = {}
+        for path, sig in (self.manifest() if self._base else self._current())[1].items():
+            if path.startswith(prefixes):
+                if domain != b"forward" and path.endswith(".py"):
+                    if sig not in self._semantic_cache:
+                        self._semantic_cache[sig] = _semantic(self.read_bytes(path))
+                        if len(self._semantic_cache) > 2048:
+                            self._semantic_cache.popitem(last=False)
+                    self._semantic_cache.move_to_end(sig)
+                    sig = self._semantic_cache[sig]
+                hashes[path] = sig
+        return _digest(domain, hashes)
 
     def weight_digest(self) -> str:
-        """Conservative AST/binary digest of ``WEIGHT_BOUNDARY_PREFIXES`` (Part 2.3).
+        """Conservative identity for unattested snapshots. Planning uses symbol dependencies."""
+        return self._boundary(b"weights", WEIGHT_BOUNDARY_PREFIXES)
 
-        Strips only comments and docstrings, preserving all helper and loader
-        bodies so helper changes (such as MoE parameter-mapping functions) are
-        never missed.
-        """
-        h = hashlib.sha256(_WEIGHT_DOMAIN)
-        for rel, fp in self._iter_tracked_files():
-            if not rel.startswith(WEIGHT_BOUNDARY_PREFIXES):
-                continue
-            _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
-            _add_boundary(h, rel, sem_sig)
-        return h.hexdigest()
+    def weight_producer_digest(self):
+        return self._boundary(b"producers", WEIGHT_PRODUCER_PREFIXES)
 
     def forward_digest(self) -> str:
-        """Digest of the forward and kernel boundary (Foundry archive key, Part 2.4)."""
-        h = hashlib.sha256(_FORWARD_DOMAIN)
-        for rel, fp in self._iter_tracked_files():
-            if not rel.startswith(FORWARD_BOUNDARY_PREFIXES):
-                continue
-            _, _, sem_sig = self._file_signatures(rel, fp, need_sem=True)
-            _add_boundary(h, rel, sem_sig)
-        return h.hexdigest()
+        return self._boundary(b"forward", FORWARD_BOUNDARY_PREFIXES)
 
-    def read(self, path: str) -> Optional[str]:
-        """The exact UTF-8 text of ``path`` (preserving CRLF), or None if absent."""
-        _, fp = self._checked_target(path)
-        if not fp.is_file():
-            return None
-        return fp.read_bytes().decode("utf-8")
+    def read(self, path: str) -> str | None:
+        raw = self.read_bytes(path)
+        return None if raw is None else raw.decode("utf-8")
 
-    def read_bytes(self, path: str) -> Optional[bytes]:
-        """The exact raw bytes of ``path``, or None if absent."""
-        _, fp = self._checked_target(path)
-        if not fp.is_file():
-            return None
-        return fp.read_bytes()
+    def read_bytes(self, path: str) -> bytes | None:
+        fp = self._target(path)
+        if self._base is not None and path in self._patch:
+            return self._patch[path]
+        data = fp.read_bytes() if fp.exists() else None
+        if self._base is not None:
+            sig = hashlib.sha256(data).digest() if data is not None else None
+            if sig != self._expected.get(path):
+                raise StaleTreeError(path)
+        return data
 
     def read_all_bytes(self) -> dict[str, bytes]:
-        """Snapshot raw bytes of every tracked file (including binary artifacts)."""
-        return {rel: fp.read_bytes() for rel, fp in self._iter_tracked_files()}
+        return {p: self.read_bytes(p) for p in self.manifest()[1]}
 
-    def stage(
-        self, files: Mapping[str, Optional[str]], base_digest: str
-    ) -> SourceTree:
-        """Apply ``files`` into a scratch copy without mutating ``self``."""
-        normalized = self._validate_text_patch(files)
-        return self.stage_bytes(
+    def _preflight(self, files, base_digest):
+        if self._origin is not None or self._discarded:
+            raise RuntimeError("Read-only candidate")
+        for path, data in files.items():
+            self._target(path)
+            if data is not None and not isinstance(data, bytes):
+                raise TypeError(f"Expected bytes for {path}")
+            if any(str(parent) in files for parent in Path(path).parents):
+                raise InvalidSourcePathError(path)
+        if base_digest is not None:
+            current, hashes = self._current()
+            if current != base_digest:
+                raise StaleTreeError("Stale base_digest")
+            return hashes
+
+    def stage_for_plan(self, files: Mapping[str, bytes | None], base_digest: str) -> SourceTree:
+        """Overlay only modified bytes. No filesystem clone, links or scratch files."""
+        if not base_digest:
+            raise StaleTreeError("Missing base_digest")
+        view = SourceTree(self.root)
+        files = dict(files)
+        view._expected = self._preflight(files, base_digest)
+        view._patch = MappingProxyType(
             {
-                k: (v.encode("utf-8") if v is not None else None)
-                for k, v in normalized.items()
-            },
-            base_digest=base_digest,
+                p: data
+                for p, data in files.items()
+                if view._expected.get(p) != (hashlib.sha256(data).digest() if data is not None else None)
+            }
         )
+        view._base = self
+        view._origin = self
+        view._semantic_cache = self._semantic_cache
+        return view
 
-    def stage_for_plan(
-        self, files: Mapping[str, bytes | None], base_digest: str
-    ) -> SourceTree | _PlanView:
-        """Overlay existing files only. Keep filesystem semantics for add/delete."""
-        normalized = self._validate_bytes_patch(files)
-        changes = {}
-        for rel, data in normalized.items():
-            if data is None or not (self._root / rel).is_file():
-                return self.stage_bytes(normalized, base_digest=base_digest)
-            changes[rel] = data
-        return _PlanView(self, changes, base_digest)
+    def stage(self, files: Mapping[str, str | None], base_digest: str) -> SourceTree:
+        return self.stage_bytes(_encode(files), base_digest)
 
-    def stage_bytes(
-        self, files: Mapping[str, Optional[bytes]], base_digest: str
-    ) -> SourceTree:
-        """Apply raw-byte ``files`` into a hardlink-backed scratch copy."""
-        normalized = self._validate_bytes_patch(files)
-        current = self.digest()
-        if current != base_digest:
-            raise StaleTreeError(
-                f"stale base_digest {base_digest!r} != current {current!r}"
-            )
-        stage_dir = Path(
-            tempfile.mkdtemp(prefix=".live_update_stage_", dir=str(self._root.parent))
-        )
+    def stage_bytes(self, files: Mapping[str, bytes | None], base_digest: str) -> SourceTree:
+        """Materialize only for consumers that need a real directory (e.g. compilers)."""
+        preview = self.stage_for_plan(files, base_digest)
+        scratch = tempfile.TemporaryDirectory(prefix=".live_update_", dir=self._root.parent)
         try:
-            staged = SourceTree._clone_tree(
-                self._root,
-                stage_dir,
-                use_hardlinks=True,
-                is_staged=True,
-                sig_cache=self._sig_cache,
-            )
-            shared_keys = frozenset(self._sig_cache) - set(normalized)
-            staged._sig_cache = _StagedIndexOverlay(self._sig_cache, shared_keys)
-            staged._file_index_cache = _StagedIndexOverlay(
-                self._file_index_cache, shared_keys
-            )
-            staged.write_bytes(normalized)
-            return staged
-        except Exception:
-            _remove_tree_files(stage_dir)
+            tree = self.copy_from(self.root, scratch.name)
+            tree.write_bytes(preview._patch, base_digest)
+            tree._scratch = scratch
+            tree._origin = self
+            tree._origin_digest = base_digest
+            tree._patch = preview._patch
+            tree._expected = preview.manifest()[1]
+            tree.verify_staged()
+            return tree
+        except BaseException:
+            scratch.cleanup()
             raise
+
+    def active_paths(self):
+        return (self._origin or self)._current()[1].keys()
+
+    def active_digest(self):
+        return (self._origin or self)._current()[0]
+
+    def verify_changes(self, changes, *, pinned=False):
+        """A plain active tree supplies replay context. Transactions bind both sides."""
+        if self._origin is None and not pinned:
+            return
+        active = self._origin or self
+        for path, change in changes.items():
+            if active.read_bytes(path) != _bytes(change.old):
+                raise StaleTreeError(path)
+        if self._origin and _encode({p: c.new for p, c in changes.items()}) != self._patch:
+            raise StaleTreeError("Candidate differs from requested changes")
+
+    def verify_staged(self) -> None:
+        if self._discarded:
+            raise RuntimeError("Discarded candidate")
+        if self._origin_digest and self.active_digest() != self._origin_digest:
+            raise StaleTreeError("Active tree changed after staging")
+        if self._expected is not None:
+            current = (self._base or self)._current()[1]
+            if current != self._expected:
+                raise StaleTreeError("Staged source changed")
 
     def discard_staged(self) -> None:
-        """Delete a scratch tree created by ``stage()``; refuses on non-staged trees."""
-        if not self._is_staged:
-            raise RuntimeError("discard_staged() may only be called on a staged copy")
-        _remove_tree_files(self._root)
+        if self._expected is None:
+            raise RuntimeError("Cannot discard active tree")
+        if self._scratch:
+            self._scratch.cleanup()
+        self._discarded = True
 
-    def _validate_text_patch(
-        self, files: Mapping[str, Optional[str]]
-    ) -> dict[str, Optional[str]]:
-        normalized: dict[str, Optional[str]] = {}
-        for raw_path, content in files.items():
-            if content is not None and not isinstance(content, str):
-                raise TypeError(
-                    f"File content for {raw_path!r} must be str or None, got {type(content).__name__}"
-                )
-            norm, _ = self._checked_target(raw_path)
-            if norm in normalized and normalized[norm] != content:
-                raise InvalidSourcePathError(
-                    f"Conflicting duplicate path in patch: {raw_path!r}"
-                )
-            normalized[norm] = content
-        return normalized
+    def _invalidate_pyc_for(self, target):
+        cache = target.parent / "__pycache__"
+        if target.suffix == ".py" and cache.is_dir() and not cache.is_symlink():
+            for fp in cache.iterdir():
+                if fp.name.startswith(target.stem + ".") and fp.suffix in BYTECODE:
+                    fp.unlink(missing_ok=True)
 
-    def _validate_bytes_patch(
-        self, files: Mapping[str, Optional[bytes]]
-    ) -> dict[str, Optional[bytes]]:
-        normalized: dict[str, Optional[bytes]] = {}
-        for raw_path, content in files.items():
-            if content is not None and not isinstance(content, bytes):
-                raise TypeError(
-                    f"File content for {raw_path!r} must be bytes or None, got {type(content).__name__}"
-                )
-            norm, _ = self._checked_target(raw_path)
-            if norm in normalized and normalized[norm] != content:
-                raise InvalidSourcePathError(
-                    f"Conflicting duplicate path in patch: {raw_path!r}"
-                )
-            normalized[norm] = content
-        return normalized
+    def _replace(self, target, data):
+        self._importers = None
+        if data is None:
+            target.unlink(missing_ok=True)
+            for parent in target.parents:
+                if parent == self._root:
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".live_update_", delete=False) as f:
+                try:
+                    f.write(data)
+                    f.close()
+                    os.replace(f.name, target)
+                finally:
+                    Path(f.name).unlink(missing_ok=True)
+        self._invalidate_pyc_for(target)
 
-    def _invalidate_pyc_for(self, target: Path) -> None:
-        if target.suffix != ".py":
-            return
-        pycache = target.parent / "__pycache__"
-        if not pycache.is_dir() or pycache.is_symlink():
-            return
-        prefix = f"{target.stem}."
-        for entry in pycache.iterdir():
-            if entry.name.startswith(prefix) and entry.suffix in _IGNORED_SUFFIXES:
-                entry.unlink(missing_ok=True)
-
-    def _prune_empty_parents(self, leaf_parent: Path) -> None:
-        cur = leaf_parent
-        while cur != self._root and cur.is_relative_to(self._root):
-            try:
-                cur.rmdir()
-            except OSError:
-                break
-            cur = cur.parent
-
-    def _apply_one_bytes(
-        self, target: Path, content: Optional[bytes], *, on_mutated=None
-    ) -> None:
-        if content is None:
-            if target.is_file():
-                target.unlink()
-                if on_mutated is not None:
-                    on_mutated()
-                self._invalidate_pyc_for(target)
-                self._prune_empty_parents(target.parent)
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".live_update_tmp_", dir=str(target.parent)
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-            os.replace(tmp_path, target)
-            if on_mutated is not None:
-                on_mutated()
-            self._invalidate_pyc_for(target)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+    def write(self, files: Mapping[str, str | None], base_digest: str | None = None) -> dict[str, str | None]:
+        undo = {p: self.read(p) for p in files}  # reject binary before mutation
+        self.write_bytes(_encode(files), base_digest)
+        return undo
 
     def write_bytes(
-        self,
-        files: Mapping[str, Optional[bytes]],
-        base_digest: Optional[str] = None,
-    ) -> dict[str, Optional[bytes]]:
-        """Write raw-byte ``files`` atomically and return exact raw undo bytes."""
-        normalized = self._validate_bytes_patch(files)
-        if base_digest is not None:
-            current = self.digest()
-            if current != base_digest:
-                raise StaleTreeError(
-                    f"stale base_digest {base_digest!r} != current {current!r}"
-                )
-
-        targets = {rel: self._checked_target(rel)[1] for rel in normalized}
-        replaced: dict[str, Optional[bytes]] = {
-            rel: (fp.read_bytes() if fp.is_file() else None)
-            for rel, fp in targets.items()
-        }
-
-        applied: list[str] = []
-        prev_idx = getattr(self, "_cached_tree_index", None)
+        self, files: Mapping[str, bytes | None], base_digest: str | None = None
+    ) -> dict[str, bytes | None]:
+        self._preflight(files, base_digest)
+        undo = {p: self.read_bytes(p) for p in files}
+        applied = []
         try:
-            for rel, content in sorted(normalized.items()):
-                self._sig_cache.pop(rel, None)
-                if content is None:
-                    self._file_index_cache.pop(rel, None)
-                self._apply_one_bytes(
-                    targets[rel],
-                    content,
-                    on_mutated=lambda r=rel: applied.append(r),
-                )
+            for p, data in files.items():
+                applied.append(p)
+                self._replace(self._target(p), data)
             importlib.invalidate_caches()
-        except Exception as orig_exc:
-            self._cached_tree_index = None
-            rb_errors: list[str] = []
-            for rel in reversed(applied):
+        except BaseException as exc:
+            failures = []
+            for p in reversed(applied):
                 try:
-                    self._apply_one_bytes(targets[rel], replaced[rel])
-                except Exception as rb_exc:
-                    rb_errors.append(f"{rel}: {rb_exc}")
-            if rb_errors:
-                raise RuntimeError(
-                    f"write_bytes failed ({orig_exc}) and rollback failed ({'; '.join(rb_errors)})"
-                ) from orig_exc
+                    self._replace(self._target(p), undo[p])
+                except Exception as failure:  # noqa: BLE001 - attempt every undo
+                    failures.append((p, str(failure)))
+            if failures:
+                raise SourceRollbackFailedError(f"Source rollback failed {failures}") from exc
             raise
-
-        if prev_idx is not None and hasattr(prev_idx, "refresh_files"):
-            try:
-                prev_idx.refresh_files(list(normalized.keys()))
-            except Exception:
-                self._cached_tree_index = None
-        else:
-            self._cached_tree_index = None
-        return replaced
-
-    def write(
-        self,
-        files: Mapping[str, Optional[str]],
-        base_digest: Optional[str] = None,
-    ) -> dict[str, Optional[str]]:
-        """Write UTF-8 ``files`` atomically, None deleting a file, and return what
-        they replaced (preserving exact line endings)."""
-        normalized = self._validate_text_patch(files)
-        # Preflight UTF-8 decodability of existing replaced files BEFORE mutating disk!
-        for rel in normalized:
-            _, fp = self._checked_target(rel)
-            if fp.is_file():
-                fp.read_bytes().decode("utf-8")
-        raw_undo = self.write_bytes(
-            {
-                k: (v.encode("utf-8") if v is not None else None)
-                for k, v in normalized.items()
-            },
-            base_digest=base_digest,
-        )
-        return {
-            k: (b.decode("utf-8") if b is not None else None)
-            for k, b in raw_undo.items()
-        }
+        return undo

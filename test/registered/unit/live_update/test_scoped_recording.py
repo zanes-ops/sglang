@@ -484,3 +484,82 @@ def test_isolated_loader_rejects_missing_entry():
     from sglang.srt.live_update.bindings import bind
     with pytest.raises(ImportError):
         bind(ast.parse("class Sampler: pass"), "srt/layers/sampler.py")
+
+
+def test_capture_service_only_caches_selection(armed, tmp_path):
+    source = """def make(x):
+    return x + 1
+def forward(x):
+    return make(x)
+def ignored(x):
+    return x
+"""
+    env = {}
+    filename = str(tmp_path / PATH)
+    exec(compile(source, filename, "exec"), env)  # noqa: S102 - fixed fixture
+    first = env["forward"]
+    counts, outputs, args, produced = [], [], [], []
+
+    def select(key, code):
+        if code.co_name != "<module>":
+            counts.append(code)
+        return key.endswith("::forward")
+
+    def calls(key, code):
+        import dis
+
+        return {
+            ins.offset: lambda fn, arg: args.append(arg)
+            for ins in dis.get_instructions(code)
+            if ins.opname == "CALL"
+        }
+
+    def prepared(key, code, offset, value):
+        produced.append((code, value))
+
+    with capture_scope(), recorder.observe_returns(
+        select,
+        lambda key, value: outputs.append(value),
+        producers={PATH + "::make": prepared},
+        calls=calls,
+    ) as active:
+        assert active
+        for i in range(3):
+            env["ignored"](i)
+            first(i)
+        # Equal bytecode, distinct code identity. A hot swap must select it again.
+        exec(compile(source, filename, "exec"), env)  # noqa: S102 - fixed fixture
+        env["forward"](8)
+        assert len(counts) == 3
+        assert counts[1] is first.__code__ and counts[2] is env["forward"].__code__
+        with recorder.observe_returns(select, None) as nested:
+            assert not nested
+    assert sys.monitoring.get_local_events(recorder._STATE.tool_id, first.__code__) == 0
+    first(9)
+    assert outputs == [1, 2, 3, 9] and args == [0, 1, 2, 8]
+    assert [v for _, v in produced] == outputs
+    assert produced[0][0] is first.__code__ and produced[3][0] is env["forward"].__code__
+    assert Stage.GRAPHS in recorder._STATE.functions[PATH + "::ignored"]
+
+
+def test_capture_service_filters_threads_and_cleans_up_on_error(armed, tmp_path):
+    events = []
+    step = armed["step"]
+    with (
+        pytest.raises(ValueError, match="capture failed"),
+        capture_scope(),
+        recorder.observe_returns(
+            lambda key, code: key == KEY, lambda key, value: events.append(value)
+        ) as active,
+    ):
+        assert active and step(1) == 2
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(step, 2).result() == 3
+        raise ValueError("capture failed")
+    assert not recorder._STATE.graph_calls
+    assert recorder._STATE.graph_start is recorder._STATE.graph_return is None
+    with capture_scope(), recorder.observe_returns(
+        lambda key, code: key == KEY, lambda key, value: events.append(value)
+    ):
+        step(3)
+    assert events == [2, 4]

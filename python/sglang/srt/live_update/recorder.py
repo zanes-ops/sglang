@@ -319,6 +319,8 @@ class _RecorderState:
         self.kernels = set()
         self.entries = {}
         self.codes = {}
+        self.graph_start = self.graph_return = None
+        self.graph_calls = {}
 
     def key(self, code):
         if code and code.co_filename.startswith(self.root):
@@ -373,6 +375,8 @@ class _RecorderState:
         )
 
     def submitted(self, code, offset, result):
+        if self.graph_return is not None and self.graph_return(code, result):
+            return
         with self.lock:
             if not self.active or not (scopes := self.scopes()):
                 return
@@ -396,6 +400,12 @@ class _RecorderState:
                 scope.pending.append(result)
 
     def on_call(self, code, offset, target, arg):
+        if (
+            self.graph_calls
+            and (hit := self.graph_calls.get((id(code), offset)))
+            and threading.get_ident() == hit[0]
+        ):
+            hit[1](target, arg)
         # The low-level API returns only an id, so there is no join proof.
         # Thread.start itself is accounted for by submitted().
         raw = target is _thread.start_new_thread and code is not threading.Thread.start.__code__
@@ -475,6 +485,8 @@ class _RecorderState:
                     (self.registered if name.startswith("APIRouter") else self.code_as_data).add(ref)
         if not code.co_filename.startswith(self.root):
             return
+        if self.graph_start is not None:
+            self.graph_start(code)
         stack = _SCOPES.get()
         seen = self.active.get(stack[-1]) if stack else None
         if seen is not None and seen.get(id(code)) is code:
@@ -684,6 +696,74 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
                     state.monitor(False)
                     if state.sealed:
                         state.flush()
+
+
+@contextlib.contextmanager
+def observe_returns(select, callback, *, producers=None, calls=None):
+    """Share the recorder's start events for one CUDA graph capture.
+
+    A selector examines immutable bytecode. Remember misses as well as hits,
+    but never cache return values or suppress other monitoring tools.
+    """
+    state = _current()
+    mon = sys.monitoring
+    tid = state.tool_id
+    if (
+        tid is None
+        or not (mon.get_events(tid) & mon.events.PY_START)
+        or state.graph_start is not None
+    ):
+        yield False
+        return
+    owner = threading.get_ident()
+    seen, selected = {}, {}
+
+    def start(code):
+        ident = id(code)
+        if ident in seen or threading.get_ident() != owner:
+            return
+        seen[ident] = code  # keep id() unique until capture ends
+        key = state.key(code)
+        if key is None:
+            return
+        producer = producers.get(key) if producers else None
+        if producer is None and not select(key, code):
+            return
+        previous = mon.get_local_events(tid, code)
+        selected[ident] = key, producer, previous
+        events = previous | mon.events.PY_RETURN
+        if calls and producer is None:
+            for pos, handler in calls(key, code).items():
+                state.graph_calls[ident, pos] = (owner, handler)
+                events |= mon.events.CALL
+        mon.set_local_events(tid, code, events)
+
+    def returned(code, value):
+        hit = selected.get(id(code))
+        if hit is None:
+            return False
+        if threading.get_ident() == owner:
+            key, producer, _ = hit
+            if producer is None:
+                callback(key, value)
+            else:
+                # submitted -> returning producer -> its direct caller
+                caller = sys._getframe(2).f_back
+                parent = caller and selected.get(id(caller.f_code))
+                if parent and parent[1] is None:
+                    producer(parent[0], caller.f_code, caller.f_lasti, value)
+        return True
+
+    state.graph_start, state.graph_return = start, returned
+    try:
+        yield True
+    finally:
+        state.graph_start = state.graph_return = None
+        state.graph_calls.clear()
+        for ident, (_, _, previous) in selected.items():
+            mon.set_local_events(tid, seen[ident], previous)
+        seen.clear()
+        selected.clear()
 
 
 def record_weight_peer(pid):

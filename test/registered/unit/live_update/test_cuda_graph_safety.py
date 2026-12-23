@@ -582,6 +582,26 @@ class TestGraphSafety(CustomTestCase):
             communication=KernelCommunication.LOCAL,
         )
 
+    def test_added_nodes_match_cuda_bindings_during_capture(self):
+        x = torch.ones(128, device="cuda")
+        x.add_(1)
+        graph = torch.cuda.CUDAGraph()
+        self.addCleanup(graph.reset)
+        observations = []
+        with torch.cuda.graph(graph):
+            raw = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+            for count in (0, 1, 8, 0, 32):
+                before = {int(n) for n in driver.nodes(raw)}
+                snapshot = driver.node_snapshot(raw)
+                for _ in range(count):
+                    x.add_(1)
+                expected = {int(n) for n in driver.nodes(raw)} - before
+                actual = driver.added_nodes(raw, snapshot)
+                observations.append((count, expected, list(map(int, actual))))
+        for count, expected, actual in observations:
+            self.assertEqual(len(expected), count)
+            self.assertCountEqual(actual, expected)
+
     def test_automatic_forward_return_replay_and_undo(self):
         self._exercise_forward_boundary(interior=False)
 

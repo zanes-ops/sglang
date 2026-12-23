@@ -1,5 +1,6 @@
 """Fail closed on missing observation, unsafe layouts or unrelated edits."""
 
+import struct
 import sys
 import unittest
 from contextlib import nullcontext
@@ -69,6 +70,53 @@ class TestCaptureBoundaries(CustomTestCase):
             patch.object(driver, "find_in_clone", side_effect=lambda n, g: n + 10)
         )
         self.edges = self.enterContext(patch.object(driver, "edges"))
+
+    def test_added_nodes_match_identity_difference_in_driver_order(self):
+        def packed(nodes):
+            return struct.pack(f"{len(nodes)}P", *nodes)
+
+        for before, after in (
+            ([], []),
+            ([], [4, 2]),
+            ([3, 7], [3, 7]),
+            ([3, 7], [3, 7, 4, 2]),
+            ([3, 7], [4, 2, 3, 7]),
+            ([3, 7], [7, 4, 3, 2]),
+            ([3, 7], [7, 3]),
+            ([3, 7], [7, 4]),
+        ):
+            with (
+                self.subTest(before=before, after=after),
+                patch.object(driver, "cu", SimpleNamespace(CUgraphNode=int)),
+                patch.object(driver, "node_snapshot", return_value=packed(after)),
+            ):
+                self.assertEqual(
+                    driver.added_nodes(7, packed(before)),
+                    [n for n in after if n not in before],
+                )
+
+    def test_snapshot_without_direct_binding(self):
+        with (
+            patch.object(driver, "_libcuda", side_effect=OSError),
+            patch.object(driver, "nodes", side_effect=[[7, 3], [4, 7, 3, 2]]),
+            patch.object(driver, "cu", SimpleNamespace(CUgraphNode=int)),
+        ):
+            before = driver.node_snapshot(7)
+            self.assertEqual(driver.added_nodes(7, before), [4, 2])
+
+    def test_snapshot_rejects_cuda_error_or_changing_count(self):
+        lib = Mock()
+        with (
+            patch.object(driver, "_libcuda", return_value=lib),
+            patch.object(driver, "node_count", return_value=3),
+        ):
+            lib.cuGraphGetNodes.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "cuGraphGetNodes"):
+                driver.node_snapshot(7)
+            # Leaving capacity at four simulates a node added between queries.
+            lib.cuGraphGetNodes.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "graph changed"):
+                driver.node_snapshot(7)
 
     def test_resolve_once_on_clone(self):
         class Graph:

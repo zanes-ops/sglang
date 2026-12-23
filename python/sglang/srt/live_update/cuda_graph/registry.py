@@ -324,7 +324,7 @@ class GraphRegistry:
             name,
             count,
             (_freeze_value(arg),),
-            {int(n) for n in driver.nodes(graph)},
+            driver.node_snapshot(graph),
         )
 
     def _observe_gate(self, key, phase, count, arg):
@@ -354,7 +354,7 @@ class GraphRegistry:
                     name,
                     count,
                     (_freeze_value(arg), x),
-                    {int(n) for n in driver.nodes(graph)},
+                    driver.node_snapshot(graph),
                 )
         elif (start := self._gate_starts.pop(slot, None)) is not None:
             self._finish_region(graph, start, arg)
@@ -363,7 +363,7 @@ class GraphRegistry:
         name, count, sources, before = start
         try:
             output = _freeze_value(value)
-            added = tuple(n for n in driver.nodes(graph) if int(n) not in before)
+            added = tuple(driver.added_nodes(graph, before))
             if (
                 any(source.layout_key() != output.layout_key() for source in sources)
                 or len(added) != count
@@ -523,7 +523,7 @@ class GraphRegistry:
         cap_graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
         if cap_graph is None:
             return fn(*args, **kwargs)
-        before_ids = {int(n) for n in driver.nodes(cap_graph)}
+        before_ids = driver.node_snapshot(cap_graph)
         segmented = None
         if region and not schedule_only:
             if host_buffers:
@@ -553,7 +553,7 @@ class GraphRegistry:
             uploads = []
             copies = ()
             out = self._run_recorded(fn, args, kwargs)
-        added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
+        added = driver.added_nodes(cap_graph, before_ids)
         if segmented is not None:
             segmented.nodes = tuple(added)
             try:

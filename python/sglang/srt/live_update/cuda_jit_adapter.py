@@ -84,7 +84,13 @@ class _LiveJitModuleProxy:
             def invoke(*args, **kwargs):
                 return getattr(_RUNTIME.active[self.sid].module, name)(*args, **kwargs)
 
-            self.exports[name] = invoke
+            from sglang.srt.live_update.cuda_graph import registry
+
+            self.exports[name] = (
+                registry.recorded_op(f"cuda_jit/{self.sid}/{name}")(invoke)
+                if registry.enabled()
+                else invoke
+            )
         return self.exports[name]
 
 
@@ -334,6 +340,13 @@ class CudaJitKernelAdapter(KernelAdapter):
         )
         _RUNTIME.resident[sid, build.digest] = binding
         return binding
+
+    def graph_bindings(self, build):
+        """Load the verified module for isolated probes without switching eager calls."""
+        sid = build.name.removeprefix("cuda_jit:")
+        with _RUNTIME.lock:
+            previous = _RUNTIME.active[sid]
+            return previous, self._resolve(sid, build, previous)
 
     def activate(self, builds):
         validate_kernel_builds(builds, allow_baseline=True)

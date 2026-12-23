@@ -42,6 +42,7 @@ class _Slot:
     tables: dict
     pins: list
     backup_bytes: int
+    graph_step: object = None
 
 
 def _bind_pool(handle, borrow=None):
@@ -86,6 +87,12 @@ class SchedulerAdapter:
         self._spare_stream = None
         self._backup_bytes = 0
         self._pins = []
+        self.graph_step = None
+
+    def graph_reuse_enabled(self):
+        from sglang.srt.live_update.cuda_graph.registry import enabled
+
+        return enabled() and len(getattr(self.scheduler.tp_worker, "model_runner_list", ())) <= 1
 
     @property
     def runner(self):
@@ -235,6 +242,7 @@ class SchedulerAdapter:
         for name in (*_RUNNERS, "graph_shared_output"):
             setattr(self.runner, name, None)
         self._pins = []
+        self.graph_step = None
         _bind_pool(None)
         stages.rounding_tables().clear()
 
@@ -259,6 +267,7 @@ class SchedulerAdapter:
             stages.rounding_tables().copy(),
             pins,
             self._backup_bytes,
+            self.graph_step,
         )
         self._detach()
         if slot.tag is not None:
@@ -307,6 +316,7 @@ class SchedulerAdapter:
             setattr(self.runner, name, value)
         stages.rounding_tables().update(slot.tables)
         self._pins = slot.pins
+        self.graph_step = slot.graph_step
         self._stash = None
         self._prewarm()
         return slot.signature

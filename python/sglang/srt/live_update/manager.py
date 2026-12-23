@@ -355,6 +355,10 @@ class RankUpdater:
             if self._last and self._last.graph_edit and not tx.reversing:
                 self._last.graph_edit.step.retire(keep=int(tx.graph_edit is not None))
             self._last = None if tx.noop or tx.reversing else tx
+            if (graph_step := getattr(self._scheduler, "graph_step", None)) is not None:
+                from sglang.srt.live_update.cuda_jit_adapter import retire_libraries
+
+                retire_libraries(graph_step, self._last.kernels if self._last else ())
             if tx.plan and tx.plan.reenter_event_loop:
                 self._scheduler.request_event_loop_reentry()
         self._tx = None

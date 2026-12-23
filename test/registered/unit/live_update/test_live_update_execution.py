@@ -1560,3 +1560,58 @@ def test_native_reuse_requires_verified_sites(monkeypatch):
     swap = msgspec.structs.replace(swap, canary_verified=False)
     with pytest.raises(GraphUpdateRefused):
         graph_bridge._native(adapter, builds, [entry])
+
+
+def test_library_retirement_requires_all_graphs_and_no_inverse(monkeypatch):
+    from collections import Counter
+
+    from sglang.kernels.jit.utils.compile import loader
+    from sglang.srt.live_update.cuda_graph import driver
+    from sglang.srt.live_update.cuda_graph.step import GraphStep
+
+    runtime = cuda._Bindings()
+    monkeypatch.setattr(cuda, "_RUNTIME", runtime)
+    released = []
+    monkeypatch.setattr(loader, "unload_jit", lambda module: released.append(module.index))
+    monkeypatch.setattr(driver, "func_module", lambda handle: handle)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def binding(i):
+        b = KernelBuild(
+            name="cuda_jit:example",
+            family="cuda_jit",
+            path=f"/test/a2-module-{i}.so",
+            digest=str(i),
+            is_baseline=i == 1,
+        )
+        module = SimpleNamespace(index=i, _lu_query_module_function=lambda: i)
+        return SimpleNamespace(module=module, build=b)
+
+    base, old, new = map(binding, [1, 2, 3])
+    runtime.active["example"] = new
+    runtime.resident = {("example", item.build.digest): item for item in (base, old, new)}
+    runtime.extra_loads = 2
+    active, stashed = object(), object()
+    view = SimpleNamespace(
+        all_live_entries=lambda: [active, stashed], entries=lambda: [active], unpatchable=lambda: ()
+    )
+    refs = Counter()
+    step = GraphStep(SimpleNamespace(registry=view, references=lambda receipts: refs))
+    cuda.retire_libraries(step, ())
+    assert not released
+    view.all_live_entries = view.entries
+    cuda.retire_libraries(step, [(cuda.CudaJitKernelAdapter, [old.build], [new.build])])
+    assert not released
+    refs[2] = 1
+    cuda.retire_libraries(step, ())
+    assert not released
+    refs.clear()
+    query = new.module._lu_query_module_function
+    new.module._lu_query_module_function = None
+    cuda.retire_libraries(step, ())
+    assert not released
+    new.module._lu_query_module_function = query
+    cuda.retire_libraries(step, ())
+    cuda.retire_libraries(step, ())
+    assert released == [2] and runtime.extra_loads == 1
+    assert set(runtime.resident) == {("example", "1"), ("example", "3")}

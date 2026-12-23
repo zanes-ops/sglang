@@ -296,6 +296,10 @@ class CudaJitKernelAdapter(KernelAdapter):
 
     def _compile_batch(self, live, staged, artifacts, jobs, deadline_s):
         env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_LIVE_UPDATE_")}
+        # Use the same optional module anchor for the baseline and staged libraries.
+        flag = "SGLANG_LIVE_UPDATE_CUDA_GRAPH"
+        if flag in os.environ:
+            env[flag] = os.environ[flag]
         env.update(CUDA_VISIBLE_DEVICES="", MAX_JOBS="4")
         command = [sys.executable, "-P", "-m", __name__, live, staged, artifacts]
         child = subprocess.Popen(
@@ -370,6 +374,73 @@ class CudaJitKernelAdapter(KernelAdapter):
             binding = _RUNTIME.active.get(build.name.removeprefix("cuda_jit:"))
             if not binding or binding.build != build or binding.manifest.digest != build.digest:
                 raise RuntimeError(f"CUDA JIT binding drift for {build.name}")
+
+
+class _GraphLibraries:
+    """Only GraphStep.finalize may drop TVM's module pin on an idle rank."""
+
+    family = CUDA_JIT_FAMILY
+
+    def graph_kernels(self, builds):
+        from sglang.srt.live_update.cuda_graph.spec import KernelRef
+
+        refs = []
+        for b in builds:
+            sid = b.name.removeprefix("cuda_jit:")
+            binding = _RUNTIME.resident.get((sid, b.digest))
+            if not binding or binding.build != b:
+                return []
+            query = getattr(binding.module, "_lu_query_module_function", None)
+            if not callable(query) or not (handle := query()):
+                return []
+            refs.append(KernelRef(name=b.name, func=int(handle)))
+        return refs
+
+    def release(self, builds):
+        from sglang.kernels.jit.utils.compile.loader import unload_jit
+
+        released = []
+        for b in builds:
+            sid = b.name.removeprefix("cuda_jit:")
+            key = sid, b.digest
+            binding = _RUNTIME.resident.get(key)
+            if not binding or binding.build != b or b.is_baseline or _RUNTIME.active.get(sid) is binding:
+                continue
+            unload_jit(binding.module)
+            del _RUNTIME.resident[key], binding
+            # A non-graph Python reference can still keep the library mapped.
+            try:
+                with open("/proc/self/maps", encoding="utf-8", errors="ignore") as maps:
+                    if any(b.path in line for line in maps):
+                        continue
+            except OSError:
+                continue
+            _RUNTIME.extra_loads -= 1
+            released.append(b)
+        return released
+
+
+def retire_libraries(step, inverses):
+    """Account for eager bindings and the one retained inverse in addition to graph receipts."""
+    with _RUNTIME.lock:
+        if not _RUNTIME.extra_loads:
+            return
+        view = step.updater.registry
+        live = view.all_live_entries()
+        # Do not make an unload decision from a view that excludes a spare
+        # generation or a graph owned by another capture scope.
+        if not live or set(live) != set(view.entries()):
+            return
+        bound = {item.build for item in _RUNTIME.active.values()}
+        for adapter, previous, _ in inverses:
+            if adapter.family == CUDA_JIT_FAMILY:
+                bound.update(previous)
+        step.finalize(
+            adapters=[_GraphLibraries()],
+            loaded={item.build: None for item in _RUNTIME.resident.values()},
+            active=tuple(bound),
+            keep=1,
+        )
 
 
 if __name__ == "__main__":

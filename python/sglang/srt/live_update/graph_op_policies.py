@@ -29,13 +29,6 @@ from sglang.srt.live_update.cuda_graph.spec import (
 
 logger = logging.getLogger(__name__)
 
-# Certified local CUDA JIT source families (relative to python/sglang/).
-_LOCAL_CUDA_JIT_PREFIXES = (
-    "kernels/jit/csrc/elementwise/activation.cuh",
-    "kernels/jit/csrc/elementwise/rmsnorm.cuh",
-    "kernels/jit/csrc/sampling/argmax.cuh",
-)
-
 # Exports that are known to participate in collectives or unsupported alias/quant paths.
 _REFUSED_EXPORT_SUBSTRINGS = (
     "allreduce",
@@ -60,11 +53,15 @@ def classify_cuda_jit_communication(manifest: Any) -> KernelCommunication:
         return KernelCommunication.UNKNOWN
     if any(is_collective(exp) for exp in exports):
         return KernelCommunication.UNKNOWN
-    # Check whether the primary source unit is one of our certified local families.
     spec_json = getattr(manifest, "spec_json", "") or ""
     if any(is_collective(dep) for dep in deps):
         return KernelCommunication.UNKNOWN
-    for pfx in _LOCAL_CUDA_JIT_PREFIXES:
+    # Match source names at decision time. No kernel is built at module import.
+    for pfx in (
+        "kernels/jit/csrc/elementwise/activation.cuh",
+        "kernels/jit/csrc/elementwise/rmsnorm.cuh",
+        "kernels/jit/csrc/sampling/argmax.cuh",
+    ):
         stem = pfx.split("kernels/jit/csrc/", 1)[-1]
         if pfx in deps or stem in spec_json:
             return KernelCommunication.LOCAL

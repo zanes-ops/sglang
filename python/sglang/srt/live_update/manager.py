@@ -664,6 +664,14 @@ class LiveUpdateManager:
                 files=change.new, kernel_builds=u.kernel_builds,
             )
             actions = {r.graph_action for r in decisions}
+            if (
+                actions == {"keep"}
+                and u.kernel_builds
+                and all(b.family == "cuda_jit" for b in u.kernel_builds)
+                and not u.plan.functions
+                and not u.plan.requires_graph_mapping
+            ):
+                return "keep"
             if actions <= {"patch", "reinstantiate"}:
                 return "reinstantiate" if "reinstantiate" in actions else "patch"
         if u.plan.requires_graph_mapping:

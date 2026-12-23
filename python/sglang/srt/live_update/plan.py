@@ -213,6 +213,22 @@ def _epoch(records, digest, backend, runtime, expected):
 _PROCESSORS = ("srt/multimodal/processors/", "kernels/ops/mm/process/")
 _TOKENIZER_INIT = "srt/managers/tokenizer_manager.py::TokenizerManager.init_tokenizer_and_processor"
 _MM_INIT = "srt/managers/multimodal_processor.py::import_processors"
+_GRAPH_RPC = "srt/live_update/cuda_graph/rpc.py"
+
+
+def _dormant_graph_rpc(records):
+    # Scheduler.handle_rpc_request blocks the standalone graph RPC while this
+    # service owns the undo journal. Its dispatch table exists only on import.
+    if not any(r.role == ProcessRole.HTTP for r in records):
+        return False
+    for r in records:
+        if not r.loaded_files or _GRAPH_RPC in r.loaded_files:
+            return False
+        callers = (k for stages in r.functions.values() for chain in stages.values() for k in chain)
+        for keys in (r.functions, r.registered, r.code_as_data, r.live_entries or (), callers):
+            if any(k.partition("::")[0] == _GRAPH_RPC for k in keys):
+                return False
+    return True
 
 
 def _inactive_processors(tree, changes, records):
@@ -240,6 +256,8 @@ class _Evidence:
     """Shared by capabilities and check. Never take a majority vote over ranks."""
 
     def __init__(self, records, expected, backend, runtime, paths=None):
+        self.records = records
+        self.native_only = bool(paths) and all(p.endswith((".cu", ".cuh")) for p in paths)
         self.backend = backend
         self.runtime = runtime
         self.ranks = [r for r in records if r.is_rank]
@@ -321,7 +339,11 @@ class _Evidence:
         if parent or key in consumers[ProcessRole.HTTP] or "BootstrapServer" in name:
             ob.require(Level.FULL_RESTART)
             reasons.append("LU_PARENT_CONSUMER")
-        if name == INIT or local and name.split(".")[-1] in CONSTRUCTORS:
+        init = name == INIT
+        if init and not local and path == _GRAPH_RPC and self.native_only and not self.errors:
+            # Retain the edge in the impact set so undo rechecks fresh records.
+            init = not _dormant_graph_rpc(self.records)
+        if init or local and name.split(".")[-1] in CONSTRUCTORS:
             ob.require(Level.WARM_RESTART)
             reasons.append("LU_DERIVED_STATE")
         if key in consumers[ProcessRole.DETOKENIZER] or key in consumers[ProcessRole.RANK]:
@@ -659,7 +681,7 @@ def plan(
 
 def undo_covered(plan, paths, impact, records, roster):
     """Recheck just the recorded consumers, without re-parsing or re-planning."""
-    evidence = _Evidence(records, roster, True, True, set())
+    evidence = _Evidence(records, roster, True, True, set(paths))
     if evidence.errors or evidence.data.keys() & paths.keys():
         return False
     if any(not set(plan.reset_slots).issubset(r.managed_slots) for r in evidence.ranks):

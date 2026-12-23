@@ -1,0 +1,284 @@
+"""Native edits must reach graph verification without skipping real owners."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import msgspec
+import pytest
+from sglang.srt.live_update import cuda_jit_adapter as cuda
+from sglang.srt.live_update import graph_bridge, recorder
+from sglang.srt.live_update.cuda_graph import driver, registry
+from sglang.srt.live_update.cuda_graph.spec import GraphAction, GraphUpdateRefused
+from sglang.srt.live_update.manager import LiveUpdateManager, RankUpdater
+from sglang.srt.live_update.plan import FileChange, Level, Plan, plan, undo_covered
+from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
+from sglang.srt.live_update.source_tree import SourceTree
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+ARGMAX = "kernels/jit/csrc/sampling/argmax.cuh"
+ACT = "kernels/jit/csrc/elementwise/activation.cuh"
+RPC = "srt/live_update/cuda_graph/rpc.py"
+POLICY = "srt/live_update/graph_op_policies.py"
+
+
+@pytest.fixture
+def sources(tmp_path):
+    pkg = Path(recorder.__file__).parents[2]
+    tree = SourceTree(str(tmp_path))
+    paths = (
+        ARGMAX,
+        ACT,
+        POLICY,
+        RPC,
+        "srt/live_update/cuda_graph/kernel_swap.py",
+        "kernels/ops/activation/activation.py",
+        "kernels/ops/sampling/argmax_jit.py",
+    )
+    tree.write({p: (pkg / p).read_text() for p in paths})
+    return tree
+
+
+def records(**extra):
+    r = StageRecord(
+        role=ProcessRole.RANK,
+        rank=0,
+        pid=10,
+        coverage_complete=True,
+        loaded_files=("srt/managers/scheduler.py", POLICY),
+    )
+    parent = StageRecord(
+        role=ProcessRole.HTTP,
+        pid=9,
+        coverage_complete=True,
+        loaded_files=("srt/entrypoints/http_server.py",),
+    )
+    return [parent, r, msgspec.structs.replace(r, rank=1, pid=11, **extra)]
+
+
+def preview(tree, path, recs, impact=None):
+    old = tree.read(path)
+    edit = FileChange(path=path, old=old, new=old + "\n// edit\n")
+    return plan(
+        [edit],
+        recs,
+        tree,
+        kernels=[cuda.CudaJitKernelAdapter()],
+        backend_certified=True,
+        allow_live_runtime=True,
+        _impact=impact,
+    )
+
+
+@pytest.mark.parametrize("path", [ARGMAX, ACT])
+def test_native_policy_is_not_an_import_time_build(sources, path):
+    p = preview(sources, path, records())
+    assert p.level == Level.MODEL_FORWARD and p.live_eligible
+    assert p.kernel_families == ((path, "cuda_jit"),)
+    assert p.rerun == (Stage.GRAPHS,) and p.reenter_event_loop
+    assert p.invalidate_graph_archive and not p.reload_weights
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"loaded_files": (RPC,)},
+        {"loaded_files": ()},
+        {"coverage_gap": True},
+        {"registered": (RPC + "::_swap",)},
+        {"code_as_data": (RPC,)},
+        {"functions": {RPC + "::handle": {Stage.SERVE: ()}}},
+        {"functions": {"srt/test.py::f": {Stage.SERVE: (RPC + "::_swap",)}}},
+    ],
+)
+def test_rpc_evidence_on_one_rank_invalidates_plan_and_undo(sources, evidence):
+    impact = set()
+    p = preview(sources, ACT, records(), impact)
+    roster = [(r.role, r.rank, r.pid, r.generation) for r in records()]
+    assert undo_covered(p, {ACT: ""}, impact, records(), roster)
+    observed = records(**evidence)
+    assert not preview(sources, ACT, observed).live_eligible
+    assert not undo_covered(p, {ACT: ""}, impact, observed, roster)
+
+
+def test_real_owners_not_hidden(sources):
+    assert not preview(sources, ACT, records()[1:]).live_eligible
+    assert preview(sources, RPC, records()).full_restart
+    sources.write({"srt/layers/example.py": f"op = load_jit(cuda_files=['{ARGMAX}'])"})
+    assert preview(sources, ARGMAX, records()).level == Level.WARM_RESTART
+    sources.write({"srt/layers/quantization/example.py": f"source = '{ARGMAX}'"})
+    assert preview(sources, ARGMAX, records()).level == Level.WEIGHT
+
+
+@pytest.fixture
+def eager(monkeypatch):
+    """Use real planning, coverage and receipts with a stubbed CUDA driver."""
+    graph = object()
+    runner = SimpleNamespace(
+        eager_runner=None,
+        decode_cuda_graph_runner=SimpleNamespace(backend=SimpleNamespace(_graphs={1: graph})),
+    )
+    active = SimpleNamespace(
+        graph=lambda: graph, template=[], stale="", sites=[], record_errors={}, tag="decode"
+    )
+    reg = SimpleNamespace(armed=True, _capture_errors=[], entries=lambda: [active])
+    monkeypatch.setattr(registry, "get_registry", lambda: reg)
+    monkeypatch.setattr(driver, "nodes", list)
+    monkeypatch.setattr(driver, "node_kind", lambda node: "kernel")
+    monkeypatch.setattr(
+        driver, "kernel_node_at", lambda node: SimpleNamespace(func=node, name="op")
+    )
+    monkeypatch.setattr(
+        driver, "kernel_nodes", lambda nodes: [driver.kernel_node_at(n) for n in nodes]
+    )
+    monkeypatch.setattr(driver, "func_module", lambda fn: fn // 10)
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+
+    def binding(digest):
+        manifest = cuda.JitManifest(
+            spec_id="sid",
+            spec_json="{}",
+            deps=((ARGMAX, digest),),
+            digest=digest,
+            so_path=f"/tmp/{digest}.so",
+            binary_sha256=digest,
+            exports=("argmax",),
+        )
+        return SimpleNamespace(
+            build=manifest.build(digest == "old"),
+            manifest=manifest,
+            module=SimpleNamespace(_lu_query_module_function=lambda: 71),
+        )
+
+    state = cuda._Bindings()
+    old, new = binding("old"), binding("new")
+    state.active["sid"] = old
+    state.resident = {("sid", b.build.digest): b for b in (old, new)}
+    monkeypatch.setattr(cuda, "_RUNTIME", state)
+    sc = SimpleNamespace(
+        runner=runner,
+        graph_step=None,
+        updater=SimpleNamespace(adapters={"cuda_jit": cuda.CudaJitKernelAdapter()}),
+    )
+    p = Plan(
+        level=Level.MODEL_FORWARD,
+        rerun=(Stage.GRAPHS,),
+        kernel_paths=(ARGMAX,),
+        kernel_families=((ARGMAX, "cuda_jit"),),
+        rebuild_graphs=True,
+    )
+
+    def prepare():
+        return graph_bridge.prepare(sc, p, {ARGMAX: "a"}, {ARGMAX: "b"}, [new.build])
+
+    return prepare, old, active, runner
+
+
+def test_prove_keep_apply_and_undo(eager):
+    prepare, _, entry, runner = eager
+    entry.template.append(89)  # A different CUmodule.
+    edit = prepare()
+    assert edit.decision.action == GraphAction.KEEP and edit.decision.source_modules == (7,)
+    edit.apply(runner)
+    assert edit.step.pending == 1
+    edit.undo(runner)
+    assert edit.step.pending == 0
+
+
+def test_same_module_sibling_and_late_launch_block_keep(eager):
+    prepare, _, entry, runner = eager
+    edit = prepare()
+    entry.template.append(79)  # Different function, same CUmodule as the anchor.
+    with pytest.raises(GraphUpdateRefused):
+        edit.apply(runner)
+    assert edit.step.pending == 0 and prepare() is None
+
+
+def test_unknown_and_incomplete_coverage_never_vote_keep(eager):
+    prepare, old, entry, runner = eager
+    entry.record_errors["cuda_jit/sid/argmax"] = "missed site"
+    assert prepare() is None
+    entry.record_errors.clear()
+    entry.sites = [SimpleNamespace(op="cuda_jit/sid/argmax", nodes=())]
+    assert prepare() is None
+    entry.sites.clear()
+    old.module._lu_query_module_function = None
+    assert prepare() is None
+    old.module._lu_query_module_function = lambda: 0
+    assert prepare() is None
+    old.module._lu_query_module_function = lambda: 71
+    runner.decode_cuda_graph_runner.backend._graphs[2] = object()
+    assert prepare() is None
+
+
+def test_no_sites_does_not_override_a_policy_refusal(eager, monkeypatch):
+    from sglang.srt.live_update import graph_op_policies
+
+    prepare, _, _, _ = eager
+    monkeypatch.setattr(graph_op_policies, "build_cuda_jit_graph_swaps", lambda **kw: (None, {}))
+    assert prepare() is None
+
+
+def test_unverified_specialization_blocks_keep(eager):
+    prepare, _, _, _ = eager
+    new = cuda._RUNTIME.resident["sid", "new"]
+    new.manifest = msgspec.structs.replace(new.manifest, refusal="incomplete dependencies")
+    assert prepare() is None
+
+
+@pytest.mark.parametrize(
+    "peer, expected", [("keep", "keep"), ("patch", ""), ("recapture", ""), ("", "")]
+)
+def test_keep_requires_all_ranks(peer, expected):
+    plan = Plan(level=Level.MODEL_FORWARD, kernel_paths=(ARGMAX,))
+    update = SimpleNamespace(plan=plan, kernel_builds=[SimpleNamespace(family="cuda_jit")])
+    change = SimpleNamespace(prepared=update, restart=False, undo_id="", old={}, new={})
+
+    def reply(action):
+        return SimpleNamespace(graph_action=action)
+
+    mgr = SimpleNamespace(_step=lambda *a, **kw: [reply("keep"), reply(peer)])
+    assert LiveUpdateManager._graph_vote(mgr, change, [reply("ready")] * 2, 1) == expected
+
+
+def test_keep_changes_eager_binding_and_preserves_undo(sources, eager, monkeypatch):
+    _, old, _, runner = eager
+    new = cuda._RUNTIME.resident["sid", "new"]
+    adapter = cuda.CudaJitKernelAdapter()
+    monkeypatch.setattr(adapter, "prepare", lambda *args, **kwargs: [new.build])
+    monkeypatch.setattr(cuda, "_publish", cuda._RUNTIME.active.update)
+    calls = []
+    sc = SimpleNamespace(
+        runner=runner,
+        graph_step=None,
+        graph_reuse_enabled=lambda: True,
+        is_fully_idle=lambda: True,
+        set_live_update_gate=lambda closed: None,
+        matching_graph_epoch=lambda signature: "",
+        capture_model_signature=lambda: b"unchanged",
+        verify_model_signature=lambda signature: None,
+        invalidate_cuda_graph_archive=lambda: None,
+        request_event_loop_reentry=lambda: calls.append("reenter"),
+        flush_cache=lambda: calls.append("flush") or True,
+    )
+    parent, rank = records()[:2]
+    sc.updater = RankUpdater(0, sc, [adapter], pid=rank.pid, snapshot_fn=lambda: rank)
+    host = SimpleNamespace(
+        expected_processes=lambda: [(r.role, r.rank, r.pid, 0) for r in (parent, rank)],
+        collect_records=lambda deadline_s: [parent, rank],
+        collect_observers=lambda deadline_s: [parent],
+        run_rank_step=lambda deadline_s, **kw: [sc.updater.handle_step(**kw)],
+    )
+    mgr = LiveUpdateManager(
+        sources, host, [adapter], backend_certified=True, allow_live_runtime=True
+    )
+    initial = sources.digest()
+    prep = mgr.prepare({ARGMAX: sources.read(ARGMAX) + "\n// candidate"}, initial)
+    assert prep.success and cuda._RUNTIME.active["sid"] is old
+    reply = mgr.commit(initial, tx_id=prep.tx_id)
+    assert reply.success and reply.graph_action == "keep", reply
+    assert cuda._RUNTIME.active["sid"] is new and sources.digest() != initial
+    assert mgr.rollback().graph_action == "undo"
+    assert cuda._RUNTIME.active["sid"] is old and sources.digest() == initial
+    assert calls == ["flush", "reenter"] * 2

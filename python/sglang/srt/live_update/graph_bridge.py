@@ -61,6 +61,12 @@ class GraphEdit:
     def apply(self, runner):
         if self.receipt is not None or not self.current(runner):
             raise GraphUpdateRefused("serving graphs changed after the vote")
+        if self.decision.action is GraphAction.KEEP:
+            if self.step.graph_plan is not self.decision or self.step.rollback_error:
+                raise GraphUpdateRefused("stale graph keep decision")
+            # Recheck module coverage on the live templates and journal the inverse.
+            self.receipt = self.step.rebuild()
+            return
         self.receipt = self.step.commit_prepared(
             self.decision, op_impls=self.launchers, owners=self.owners
         )
@@ -74,30 +80,43 @@ class GraphEdit:
 def _native(adapter, builds, entries):
     """Connect the existing local JIT policies to the current graph inventory."""
     from sglang.srt.live_update.cuda_graph import driver, route_warp
+    from sglang.srt.live_update.cuda_jit_adapter import _GraphLibraries
     from sglang.srt.live_update.graph_op_policies import (
         build_cuda_jit_graph_swaps,
         classify_cuda_jit_communication,
     )
 
     driver.forget_functions()
-    swaps, launchers = [], {}
+    swaps, launchers, unused = [], {}, set()
     for build in builds:
         sid = build.name.removeprefix("cuda_jit:")
         prefix = f"cuda_jit/{sid}/"
-        modules = {
-            driver.func_module(driver.kernel_node_at(node).func)
-            for entry in entries
-            for site in entry.sites
-            if site.op.startswith(prefix)
-            for node in site.nodes
-            if driver.is_kernel_node(node)
-        }
-        if len(modules) != 1 or any(
-            key.startswith(prefix) for entry in entries for key in entry.record_errors
-        ):
-            raise GraphUpdateRefused("missing or ambiguous JIT module")
+        if any(key.startswith(prefix) for entry in entries for key in entry.record_errors):
+            raise GraphUpdateRefused("incomplete JIT recording")
+        sites = [s for entry in entries for s in entry.sites if s.op.startswith(prefix)]
         previous, candidate = adapter.graph_bindings(build)
         mf = previous.manifest
+        if not sites:
+            # Identify the old CUmodule independently of Python call sites.
+            # Its policy and the updater must both confirm it is absent.
+            if any(
+                classify_cuda_jit_communication(m) is not KernelCommunication.LOCAL
+                for m in (mf, candidate.manifest)
+            ):
+                raise GraphUpdateRefused("uncertified JIT module")
+            refs = _GraphLibraries().graph_kernels([previous.build])
+            if len(refs) != 1 or not (module := driver.func_module(refs[0].func)):
+                raise GraphUpdateRefused("missing JIT module anchor")
+            modules = {module}
+        else:
+            modules = {
+                driver.func_module(driver.kernel_node_at(node).func)
+                for site in sites
+                for node in site.nodes
+                if driver.is_kernel_node(node)
+            }
+            if len(modules) != 1 or not all(modules):
+                raise GraphUpdateRefused("missing or ambiguous JIT module")
         if route_warp.is_local_route_warp(mf):
             mapped = route_warp.build_route_warp_swaps(
                 previous=mf,
@@ -119,10 +138,19 @@ def _native(adapter, builds, entries):
                 communication=classify_cuda_jit_communication(mf),
             )
             launchers.update(impls)
+        if not sites:
+            # None means the policy refused. Only an explicit empty mapping
+            # certifies that no node needs changing.
+            if mapped != []:
+                raise GraphUpdateRefused("unverified graph coverage")
+            unused.update(modules)
+            continue
         if not mapped or any(not m.canary_verified or m.mismatches for m in mapped):
             raise GraphUpdateRefused("unverified CUDA JIT specialization")
         swaps.extend(msgspec.structs.replace(m, source_modules=tuple(modules)) for m in mapped)
-    return swaps, launchers, ()
+    if unused and swaps:
+        raise GraphUpdateRefused("mixed recorded and unrecorded JIT specializations")
+    return swaps, launchers, tuple(sorted(unused))
 
 
 def _map(adapter, plan, old, new, builds, entries):
@@ -134,7 +162,8 @@ def _map(adapter, plan, old, new, builds, entries):
     if builds and all(b.family == "cuda_jit" for b in builds):
         if plan.kernel_paths != (path,) or plan.functions:
             raise GraphUpdateRefused("mixed CUDA JIT change")
-        return _native(adapter.updater.adapters["cuda_jit"], builds, entries)
+        swaps, launchers, unused = _native(adapter.updater.adapters["cuda_jit"], builds, entries)
+        return swaps, launchers, (), unused
     if builds:
         from sglang.srt.live_update.cuda_graph.triton_moe import (
             MOE_PATH,
@@ -161,7 +190,7 @@ def _map(adapter, plan, old, new, builds, entries):
                 entries=entries,
                 communication=KernelCommunication.LOCAL,
             )
-        return swaps, {}, tuple(owners.values())
+        return swaps, {}, tuple(owners.values()), ()
     keys = [f.function for f in plan.functions]
     if plan.kernel_paths or not keys or any(k.partition("::")[0] != path for k in keys):
         raise GraphUpdateRefused("incomplete forward edit")
@@ -169,7 +198,7 @@ def _map(adapter, plan, old, new, builds, entries):
     launchers = {getattr(s, "op", None) or s.region: fn for s, fn in pairs}
     if len(launchers) != len(pairs):
         raise GraphUpdateRefused("ambiguous launchers")
-    return [s for s, _ in pairs], launchers, ()
+    return [s for s, _ in pairs], launchers, (), ()
 
 
 def prepare(adapter, plan, old, new, builds):
@@ -189,12 +218,13 @@ def prepare(adapter, plan, old, new, builds):
         logger.info("Recapturing CUDA graphs: %s", reasons)
         return None
     try:
-        swaps, launchers, owners = _map(adapter, plan, old, new, builds, view.entries())
-        decision = step.decide(plan=plan, swaps=swaps)
+        swaps, launchers, owners, unused = _map(adapter, plan, old, new, builds, view.entries())
+        decision = step.decide(plan=plan, swaps=swaps, verified_unused_modules=unused)
     except GraphUpdateRefused as exc:
         logger.info("Recapturing CUDA graphs: %s", exc)
         return None
-    if decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+    keep = decision.action is GraphAction.KEEP and unused and decision.source_modules == unused
+    if not keep and decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
         logger.info("Recapturing CUDA graphs: %s", decision.reasons)
         return None
     return GraphEdit(step, decision, launchers, owners, ids)

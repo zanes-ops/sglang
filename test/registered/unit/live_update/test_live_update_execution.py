@@ -1754,3 +1754,84 @@ def test_restart_undo_rechecks_fresh_limits(engine, monkeypatch, reason):
     assert reply.error_code == ("refresh" if reason == "evidence" else "stale_history")
     assert tree.digest() == current and len(group.restarts) == 1
     assert mgr.status().rollback_depth == 1 and all(not r.closed for r in group.ranks)
+
+
+
+def _reject_verified(monkeypatch, rank):
+    verify = rank.updater._verified
+
+    def reject(tx):
+        result = verify(tx)
+        if not tx.reversing:
+            raise RuntimeError("post-verification rejection")
+        return result
+
+    monkeypatch.setattr(rank.updater, "_verified", reject)
+
+
+def test_rejected_recapture_uses_current_journal_and_restores_all_ranks(engine, monkeypatch):
+    tree, group, mgr = engine
+    # A -> B was committed. Rejection of C must return to B, never to A.
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "+2")}).success
+    assert RankStep.RECOVERY_VOTE not in group.steps
+    base = tree.digest()
+    _reject_verified(monkeypatch, group.ranks[1])
+    prep = mgr.prepare({MODEL: OLD.replace("+1", "+3")}, base)
+    rejected = mgr.commit(base, tx_id=prep.tx_id)
+    assert not rejected.success and rejected.error_code == "recovered_via_fast_undo"
+    assert rejected.graph_action == "fast_undo" and "fast_undo" in rejected.seconds
+    assert group.steps[-3:] == [
+        RankStep.RECOVERY_VOTE, RankStep.FAST_UNDO, RankStep.FINALIZE,
+    ]
+    assert not group.restarts and mgr.status().ready
+    assert mgr.status().updates == 1 and mgr.status().rollback_depth == 0
+    assert rejected.tree_digest == tree.digest() == base
+    assert mgr.commit(base, tx_id=prep.tx_id).error_code == "unknown_tx_id"
+    for rank in group.ranks:
+        assert rank.modules[MODEL].Model().forward(7) == 9
+        assert rank.captures == 2 and rank.flushes == 3
+        assert not rank.closed and not rank.stashed_graph_epoch
+        assert rank.updater._tx is rank.updater._last is None
+    monkeypatch.undo()
+    assert mgr.commit(base, files={MODEL: OLD}).success
+    assert mgr.rollback().success and tree.digest() == base
+
+
+@pytest.mark.parametrize("fault", ["missing", "epoch", "capture", "weight", "quorum", "restore", "finalize"])
+def test_rejected_recapture_never_serves_a_partial_restore(engine, monkeypatch, fault):
+    tree, group, mgr = engine
+    base = tree.digest()
+    first, other = group.ranks
+    _reject_verified(monkeypatch, other)
+    if fault in ("missing", "epoch"):
+        monkeypatch.setattr(first, "matching_graph_epoch", lambda sig: "" if fault == "missing" else "stale")
+    if fault == "capture":
+        first.fail = True
+    if fault == "weight":
+        first.damage = True
+    if fault == "restore":
+        monkeypatch.setattr(first, "restore_stashed_cuda_graphs", lambda epoch: b"wrong")
+    if fault == "finalize":
+        def fail_open(closed):
+            if not closed:
+                raise RuntimeError("cannot reopen gate")
+        monkeypatch.setattr(first, "set_live_update_gate", fail_open)
+    if fault == "quorum":
+        run = group.run_rank_step
+
+        def lose_vote(**kwargs):
+            replies = run(**kwargs)
+            return replies[:1] if kwargs["step"] == RankStep.RECOVERY_VOTE else replies
+
+        monkeypatch.setattr(group, "run_rank_step", lose_vote)
+    prepared = mgr.prepare({MODEL: OLD.replace("+1", "+2")}, base)
+    result = mgr.commit(base, tx_id=prepared.tx_id)
+    assert result.error_code == "recovered_via_warm_restart"
+    assert tree.digest() == base and len(group.restarts) == 1
+    assert mgr.commit(base, tx_id=prepared.tx_id).error_code == "unknown_tx_id"
+    assert group.restarts[0]["reload_weights"] is (fault in ("weight", "quorum", "restore", "finalize"))
+    assert (RankStep.FAST_UNDO in group.steps) is (fault in ("restore", "finalize"))
+    if fault == "weight":
+        assert RankStep.RECOVERY_VOTE not in group.steps
+    if fault != "finalize":
+        assert RankStep.FINALIZE not in group.steps

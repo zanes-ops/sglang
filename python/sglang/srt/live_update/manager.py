@@ -56,6 +56,8 @@ class RankStep(str, enum.Enum):
     GRAPH_UNDO = "graph_undo"
     SWAP_AND_FLUSH = "swap_and_flush"
     REBUILD_AND_VERIFY = "rebuild_and_verify"
+    RECOVERY_VOTE = "recovery_vote"
+    FAST_UNDO = "fast_undo"
     FINALIZE = "finalize"
     UNDO = "undo"
 
@@ -262,7 +264,7 @@ class RankUpdater:
         ):
             raise RuntimeError("Invalid live plan")
         tx.plan = plan
-        tx.reversing = step in (RankStep.UNDO, RankStep.GRAPH_UNDO)
+        tx.reversing = step in (RankStep.UNDO, RankStep.GRAPH_UNDO, RankStep.FAST_UNDO)
         if tx.signature is None:
             raise RuntimeError("Missing pre-mutation rank signature")
         graph = plan.level == Level.MODEL_FORWARD
@@ -281,13 +283,16 @@ class RankUpdater:
             if plan.invalidate_graph_archive:
                 sc.invalidate_cuda_graph_archive()
         if tx.reversing:
-            if not self._last or self._last.plan != plan or epoch and epoch != self._last.id:
+            # On a rejected commit the inverse is in the open transaction.
+            journal = tx if step == RankStep.FAST_UNDO else self._last
+            if not journal or journal.plan != plan or epoch and epoch != journal.id:
                 raise RuntimeError("Lost rank undo journal")
             if reuse:
-                if self._last.graph_edit is None:
+                if journal.graph_edit is None:
                     raise RuntimeError("Missing graph undo receipt")
-                self._last.graph_edit.undo(sc.runner)
-            self._last.undo()
+                journal.graph_edit.undo(sc.runner)
+            journal.undo()
+            tx.kernels.clear()  # undo verified the old bindings; the candidate is gone.
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(graph=graph, slots=plan.reset_slots)
@@ -373,6 +378,24 @@ class RankUpdater:
     def _dispatch(self, tx, step, payload):
         if tx.noop:
             raise RuntimeError("Source-only transaction cannot mutate a worker")
+        if step == RankStep.RECOVERY_VOTE:
+            # The release path has collectives. No rank may start teardown
+            # until every peer has finished capture and owns the same stash.
+            if (
+                tx.phase == RankStep.REBUILD_AND_VERIFY
+                and not tx.reversing
+                and tx.graph_edit is None
+                and tx.plan.level == Level.MODEL_FORWARD
+                and self._scheduler.is_fully_idle()
+                and self._scheduler.matching_graph_epoch(tx.signature) == tx.id
+            ):
+                for path, report in tx.swaps:
+                    swap.verify_installed(self._resolve(path), report)
+                tx.phase = step
+                return {"stashed_graph_epoch": tx.id}
+            return {}
+        if step == RankStep.FAST_UNDO and tx.phase == RankStep.RECOVERY_VOTE:
+            return self._mutate(tx, step, tx.plan, {}, {}, (), tx.id)
         if step == RankStep.GRAPH_PLAN and tx.phase == RankStep.QUIESCE:
             from sglang.srt.live_update.graph_bridge import prepare
 
@@ -745,7 +768,7 @@ class LiveUpdateManager:
         self.seconds["restart"] = time.monotonic() - start
         self.updates = 0
         self.loaded = {}
-        self.previous = None
+        self.pending = self.previous = None
 
     def _unhealthy(self, exc):
         self.state, self.error = EngineState.UNHEALTHY, str(exc)
@@ -762,6 +785,16 @@ class LiveUpdateManager:
         if self.tree.active_digest() != target:
             raise SourceRollbackFailedError("Published source digest mismatch")
 
+    def _restore_rejected(self, change, end):
+        votes = self._step(change, RankStep.RECOVERY_VOTE, end)
+        if not all(r.stashed_graph_epoch == change.stash for r in votes):
+            return False
+        results = self._step(change, RankStep.FAST_UNDO, end)
+        self._finalize(change, end, results)
+        # The single spare slot and its inverse have both been consumed.
+        self.pending = self.previous = None
+        return True
+
     def _recover(self, change, exc, end):
         """Revert disk first. Reuse IPC weights only after affirmative integrity checks."""
         try:
@@ -776,6 +809,19 @@ class LiveUpdateManager:
                 or change.prepared.plan.level == Level.MODEL_FORWARD
             ):
                 reload = not isinstance(exc, _Failure) or exc.corrupt
+                if (
+                    change.stash
+                    and not (change.undo_id or change.finalizing or reload)
+                    and exc.code == "swap_failed"
+                ):
+                    try:
+                        restored = self._restore_rejected(change, end)
+                    except Exception as recovery:
+                        reload = True  # A partial restore cannot certify shared weights.
+                        exc = RuntimeError(f"{exc} (fast undo failed: {recovery})")
+                    else:
+                        if restored:
+                            raise _Failure("recovered_via_fast_undo", str(exc))
                 self._restart(self.digest, self.weight, self.forward, reload, end)
                 raise _Failure("recovered_via_warm_restart", str(exc))
             else:
@@ -1022,6 +1068,8 @@ class LiveUpdateManager:
             )
         except _Failure as exc:
             code, message = exc.code, str(exc)
+            if code == "recovered_via_fast_undo":
+                result["graph_action"] = "fast_undo"
         except (InvalidSourcePathError, UnicodeError) as exc:
             code, message = "fix_source", str(exc)
         except StaleTreeError as exc:

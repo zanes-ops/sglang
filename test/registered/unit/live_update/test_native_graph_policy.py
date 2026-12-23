@@ -32,6 +32,10 @@ def sources(tmp_path):
         ACT,
         POLICY,
         RPC,
+        "srt/live_update/cuda_jit_adapter.py",
+        "srt/live_update/graph_bridge.py",
+        "srt/live_update/cuda_graph/registry.py",
+        "srt/live_update/worker.py",
         "srt/live_update/cuda_graph/kernel_swap.py",
         "kernels/ops/activation/activation.py",
         "kernels/ops/sampling/argmax_jit.py",
@@ -282,3 +286,69 @@ def test_keep_changes_eager_binding_and_preserves_undo(sources, eager, monkeypat
     assert mgr.rollback().graph_action == "undo"
     assert cuda._RUNTIME.active["sid"] is old and sources.digest() == initial
     assert calls == ["flush", "reenter"] * 2
+
+
+def test_record_only_ineligible_uses_and_recheck_new_bindings(monkeypatch):
+    reg = registry.GraphRegistry()
+    reg._tags.append("decode")
+    monkeypatch.setattr(registry, "enabled", lambda: True)
+    monkeypatch.setattr(registry, "get_registry", lambda: reg)
+    monkeypatch.setattr(
+        registry.torch.cuda, "is_current_stream_capturing", lambda: True
+    )
+    monkeypatch.setattr(
+        registry.torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=1)
+    )
+    monkeypatch.setattr(driver, "capturing_graph", lambda stream: 42)
+    snapshots = []
+    monkeypatch.setattr(driver, "node_snapshot", lambda raw: snapshots.append(raw))
+    monkeypatch.setattr(driver, "added_nodes", lambda *a, **kw: [9])
+    monkeypatch.setattr(driver, "node_kind", lambda n: "kernel")
+
+    def bind(file, fn):
+        mf = SimpleNamespace(
+            deps=((file, "hash"),), exports=("run",), spec_json="{}", refusal=""
+        )
+        b = SimpleNamespace(module=SimpleNamespace(run=fn), manifest=mf)
+        monkeypatch.setitem(cuda._RUNTIME.active, "sid", b)
+
+    monkeypatch.setattr(cuda._RUNTIME, "active", {})
+    bind("kernels/jit/csrc/unsupported.cuh", lambda x: x + 1)
+    launch = cuda._LiveJitModuleProxy("sid").run
+    with graph_bridge.recapture_policy():
+        assert launch(2) == 3
+        assert not snapshots and "cuda_jit/sid/run" in reg._pending_errors[42]
+        assert not reg.recording(42).stale
+        # Preserve node ownership for nested regions.
+        reg._record_depth += 1
+        assert launch(5) == 6 and snapshots == [42]
+        reg._record_depth -= 1
+    assert launch(6) == 7 and snapshots == [42, 42]
+    bind(ACT, lambda x: x - 1)
+    with graph_bridge.recapture_policy():
+        assert launch(7) == 6 and snapshots == [42, 42, 42]
+        assert reg._pending_sites[42][-1].nodes == (9,)
+
+
+def test_new_module_or_scope_exit_restores_full_recording(monkeypatch):
+    monkeypatch.setattr(cuda._RUNTIME, "active", {})
+    with pytest.raises(ValueError, match="test failure"), graph_bridge.recapture_policy():
+        assert not registry._USE_ONLY.get()
+        with registry.use_only(frozenset({"cuda_jit/sid/run"})):
+            raise ValueError("test failure")
+    assert not registry._USE_ONLY.get()
+
+
+def test_rejected_outer_launch_cannot_expose_a_nested_site():
+    reg = registry.GraphRegistry()
+
+    def nested():
+        reg._pending_sites[7].append(registry.OpSite("inner", (2,), (), {}))
+
+    assert reg._standalone(7)
+    reg._record_use(7, "unavailable", nested, (), {})
+    assert reg.recording(7).stale
+    reg.recording(8).calls.append(object())
+    assert not reg._standalone(8)
+    reg._unary_starts["active"] = True
+    assert not reg._standalone(9)

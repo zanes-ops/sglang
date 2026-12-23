@@ -341,7 +341,16 @@ class SchedulerAdapter:
         # along with its runners, even for a GRAPHS-only edit.
         if self._stash and self.runner.attn_backend is self._stash.runner["attn_backend"]:
             self.init_all_attention_backends()
-        with pool.recapture_scope(self.runner):
+        from contextlib import nullcontext
+
+        from sglang.srt.live_update.cuda_graph.registry import enabled
+
+        policy = nullcontext()
+        if enabled():
+            from sglang.srt.live_update.graph_bridge import recapture_policy
+
+            policy = recapture_policy()
+        with pool.recapture_scope(self.runner), policy:
             self.scheduler.init_all_cuda_graphs()
         self._prewarm()
 

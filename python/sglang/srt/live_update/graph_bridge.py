@@ -24,6 +24,27 @@ from sglang.srt.live_update.recorder import Stage
 logger = logging.getLogger(__name__)
 
 
+def recapture_policy():
+    """Scope decisions to the active builds at the start of a serialized recapture."""
+    from sglang.srt.live_update.cuda_graph.route_warp import is_local_route_warp
+    from sglang.srt.live_update.cuda_jit_adapter import _RUNTIME
+    from sglang.srt.live_update.graph_op_policies import classify_cuda_jit_communication
+
+    # New bindings discovered during capture default to full recording.
+    with _RUNTIME.lock:
+        active = tuple(_RUNTIME.active.items())
+    return registry.use_only(
+        frozenset(
+            f"cuda_jit/{sid}/{name}"
+            for sid, binding in active
+            if classify_cuda_jit_communication(binding.manifest)
+            is not KernelCommunication.LOCAL
+            and not is_local_route_warp(binding.manifest)
+            for name in binding.manifest.exports
+        )
+    )
+
+
 def serving_ids(runner):
     """Exclude the spare rollback slot and reject unknown graph containers."""
     ids = set()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import functools
 import logging
 import sys
@@ -97,6 +98,16 @@ logger = logging.getLogger(__name__)
 
 _SHADOWED = ("replay", "reset", "raw_cuda_graph_exec")
 _GLOBAL_SUSPENDED = 0
+_USE_ONLY = contextvars.ContextVar("graph_use_only", default=frozenset())
+
+
+@contextlib.contextmanager
+def use_only(keys):
+    token = _USE_ONLY.set(keys)
+    try:
+        yield
+    finally:
+        _USE_ONLY.reset(token)
 
 
 @dataclass(slots=True)
@@ -105,6 +116,7 @@ class _CaptureRecord:
 
     calls: list = field(default_factory=list)
     triton: TritonCapture = field(default_factory=TritonCapture)
+    stale: str = ""
 
 
 @dataclass(eq=False)
@@ -530,6 +542,8 @@ class GraphRegistry:
         cap_graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
         if cap_graph is None:
             return fn(*args, **kwargs)
+        if not region and op_id in _USE_ONLY.get() and self._standalone(int(cap_graph)):
+            return self._record_use(int(cap_graph), op_id, fn, args, kwargs)
         before_ids = driver.node_snapshot(cap_graph)
         segmented = None
         if region and not schedule_only:
@@ -613,6 +627,27 @@ class GraphRegistry:
         )
         return out
 
+    def _standalone(self, gid):
+        # A surrounding operation still needs exact node ownership for overlap checks.
+        return not (
+            self._record_depth
+            or self._unary_starts
+            or self._gate_starts
+            or self.recording(gid).calls
+        )
+
+    def _record_use(self, gid, op_id, fn, args, kwargs):
+        # Never let a known use be mistaken for an unused module during KEEP.
+        self.reject_operator(gid, op_id, "no graph swap policy")
+        capture = self.recording(gid)
+        sites = self._pending_sites.setdefault(gid, [])
+        before = len(sites)
+        try:
+            return self._run_recorded(fn, args, kwargs)
+        finally:
+            if len(sites) != before or capture.calls:
+                capture.stale = "unverifiable nested operator ownership"
+
     def _run_recorded(self, fn, args, kwargs):
         self._record_depth += 1
         try:
@@ -680,6 +715,7 @@ class GraphRegistry:
                     template,
                     self._tags[-1] if self._tags else "other",
                     sites=sites,
+                    stale=recording.stale if recording else "",
                     record_errors=errors,
                     triton=recording.triton if recording else TritonCapture(),
                     forward_returns=dict(returns) if self._observing_returns else None,

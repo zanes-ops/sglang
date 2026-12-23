@@ -486,7 +486,56 @@ def test_isolated_loader_rejects_missing_entry():
         bind(ast.parse("class Sampler: pass"), "srt/layers/sampler.py")
 
 
-def test_capture_service_only_caches_selection(armed, tmp_path):
+@pytest.fixture(params=[False, True], ids=["python", "native"])
+def capture_probe(request):
+    if not request.param:
+        return None
+    from sglang.srt.live_update.cuda_graph.native import load_boundary
+
+    probe = load_boundary()
+    if probe is None:
+        pytest.skip("CUDA host extension unavailable")
+    return probe
+
+
+def test_filtered_capture_keeps_non_package_observations(armed, capture_probe):
+    class JITFunction:
+        fn = staticmethod(armed["ignored"])
+
+        def run(self):
+            pass
+
+    # A nested class normally has a qualified name specific to this test.
+    JITFunction.run.__code__ = JITFunction.run.__code__.replace(co_qualname="JITFunction.run")
+    with capture_scope(), recorder.observe_returns(
+        lambda *_: False, None, probe=capture_probe
+    ) as active:
+        assert active
+        inspect.signature(armed["step"])
+        JITFunction().run()
+        assert not recorder._STATE.gap
+        done = threading.Event()
+        _thread.start_new_thread(done.set, ())
+        assert done.wait(timeout=5)
+    assert KEY in recorder._STATE.code_as_data
+    assert PATH + "::ignored" in recorder._STATE.kernels
+    assert recorder.snapshot().coverage_gap
+
+
+def test_capture_keeps_native_loop_checks(armed, capture_probe):
+    uvloop = pytest.importorskip("uvloop")
+
+    async def capture():
+        with capture_scope(), recorder.observe_returns(
+            lambda *_: False, None, probe=capture_probe
+        ):
+            asyncio.get_running_loop().call_soon(armed["step"], 1)
+
+    asyncio.run(capture(), loop_factory=uvloop.new_event_loop)
+    assert recorder.snapshot().coverage_gap
+
+
+def test_capture_service_only_caches_selection(armed, tmp_path, capture_probe):
     source = """def make(x):
     return x + 1
 def forward(x):
@@ -522,6 +571,7 @@ def ignored(x):
         lambda key, value: outputs.append(value),
         producers={PATH + "::make": prepared},
         calls=calls,
+        probe=capture_probe,
     ) as active:
         assert active
         for i in range(3):
@@ -542,14 +592,15 @@ def ignored(x):
     assert Stage.GRAPHS in recorder._STATE.functions[PATH + "::ignored"]
 
 
-def test_capture_service_filters_threads_and_cleans_up_on_error(armed, tmp_path):
+def test_capture_service_filters_threads_and_cleans_up_on_error(armed, tmp_path, capture_probe):
     events = []
     step = armed["step"]
     with (
         pytest.raises(ValueError, match="capture failed"),
         capture_scope(),
         recorder.observe_returns(
-            lambda key, code: key == KEY, lambda key, value: events.append(value)
+            lambda key, code: key == KEY, lambda key, value: events.append(value),
+            probe=capture_probe,
         ) as active,
     ):
         assert active and step(1) == 2
@@ -563,3 +614,34 @@ def test_capture_service_filters_threads_and_cleans_up_on_error(armed, tmp_path)
     ):
         step(3)
     assert events == [2, 4]
+
+
+def test_capture_keeps_stages_and_callbacks_after_cache_hits(armed, capture_probe):
+    step = armed["step"]
+    hits = []
+    with capture_scope(), recorder.observe_returns(
+        lambda key, code: key == KEY,
+        lambda key, value: hits.append(value),
+        probe=capture_probe,
+    ):
+        assert step(1) == 2 and step(2) == 3
+        with capture_scope(Stage.WEIGHTS):
+            assert step(3) == 4
+        assert step(4) == 5
+    assert hits == [2, 3, 4, 5]
+    assert set(recorder._STATE.functions[KEY]) == {Stage.GRAPHS, Stage.WEIGHTS}
+
+
+def test_new_observer_reselects_seen_stage_code(armed, capture_probe):
+    hits = []
+    step = armed["step"]
+    with capture_scope():
+        step(0)
+        for i in range(2):
+            with recorder.observe_returns(
+                lambda key, code: key == KEY,
+                lambda key, value: hits.append(value),
+                probe=capture_probe,
+            ):
+                step(i)
+    assert hits == [1, 2]

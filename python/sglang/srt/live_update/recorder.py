@@ -195,6 +195,8 @@ _REQUIRED = (
 )
 _RESOURCES = {Stage.WEIGHTS, Stage.BACKENDS, Stage.GRAPHS, Stage.POOLS}
 _STATE = None
+_JIT_RUN = "JITFunction.run"
+_REFLECTION = ("APIRouter.add_api_route", "signature", "getsource")
 
 
 def live_entry(*, owner: str, mode: str, profile: str = "", rewrite_hints=()):
@@ -462,9 +464,9 @@ class _RecorderState:
 
     def on_start(self, code, offset):
         name = code.co_qualname
-        if name == "JITFunction.run":
+        if name == _JIT_RUN:
             self.record_jit(sys._getframe(1).f_locals["self"], set())
-        if name in ("APIRouter.add_api_route", "signature", "getsource"):
+        if name in _REFLECTION:
             args = sys._getframe(1).f_locals
             fn = args.get({"getsource": "object", "signature": "obj"}.get(name, "endpoint"))
             # Triton reads signatures while constructing the very wrapper
@@ -698,8 +700,30 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
                         state.flush()
 
 
+def _filter_events(stack, tid, state, probe, seen):
+    """Route potential hits through the unchanged Python callbacks."""
+    mon = sys.monitoring
+    dispatch = probe.make_recorder(
+        state.on_start,
+        state.on_call,
+        state.graph_calls,
+        vars(_thread),
+        "start_new_thread",
+        state.uvloop,
+        state.root,
+        state.root + "srt/live_update/",
+        frozenset((_JIT_RUN, *_REFLECTION)),
+        _SCOPES,
+        state.active,
+        seen,
+    )
+    for event in (mon.events.PY_START, mon.events.PY_RESUME, mon.events.CALL):
+        old = mon.register_callback(tid, event, dispatch)
+        stack.callback(mon.register_callback, tid, event, old)
+
+
 @contextlib.contextmanager
-def observe_returns(select, callback, *, producers=None, calls=None):
+def observe_returns(select, callback, *, producers=None, calls=None, probe=None):
     """Share the recorder's start events for one CUDA graph capture.
 
     A selector examines immutable bytecode. Remember misses as well as hits,
@@ -756,7 +780,10 @@ def observe_returns(select, callback, *, producers=None, calls=None):
 
     state.graph_start, state.graph_return = start, returned
     try:
-        yield True
+        with contextlib.ExitStack() as stack:
+            if probe is not None and state.active:
+                _filter_events(stack, tid, state, probe, seen)
+            yield True
     finally:
         state.graph_start = state.graph_return = None
         state.graph_calls.clear()

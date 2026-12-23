@@ -201,6 +201,7 @@ class GraphRegistry:
 
     @contextlib.contextmanager
     def scope(self, tag: str, *, operators=None):
+        from sglang.srt.live_update.cuda_graph import native
         from sglang.srt.live_update.cuda_graph.forward import (
             FORWARD_ROOTS,
             STAGE_PREPARE,
@@ -238,6 +239,12 @@ class GraphRegistry:
                     if service is not None and recorder.get_out_dir() is None:
                         # Full service installed but never armed (standalone tools).
                         service = None
+                    if (
+                        service is not None
+                        and torch.cuda.is_initialized()
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        service = functools.partial(service, probe=native.load_boundary())
                     self._observing_returns = stack.enter_context(
                         observe_returns(
                             sites.select,

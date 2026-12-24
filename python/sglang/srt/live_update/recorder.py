@@ -183,6 +183,11 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
         return self.role == ProcessRole.RANK
 
 
+def has_complete_coverage(record):
+    """All three readers must reject both old and new gap flags."""
+    return record.coverage_complete and not (record.missing or record.monitoring_gap or record.coverage_gap)
+
+
 _SCOPES = contextvars.ContextVar("live_update_scopes", default=())
 _REQUIRED = (
     Stage.SCHED_INIT,
@@ -193,6 +198,7 @@ _REQUIRED = (
     Stage.BACKENDS,
     Stage.GRAPHS,
 )
+_REQUIRED_BY_ROLE = {ProcessRole.RANK: _REQUIRED, ProcessRole.WEIGHT_DAEMON: (Stage.WEIGHTS,)}
 _RESOURCES = {Stage.WEIGHTS, Stage.BACKENDS, Stage.GRAPHS, Stage.POOLS}
 _STATE = None
 _JIT_RUN = "JITFunction.run"
@@ -513,9 +519,10 @@ class _RecorderState:
 
     def monitor(self, enable):
         mon = sys.monitoring
+        if self.tool_id is None and not enable:
+            return
+        events = mon.events
         if self.tool_id is None:
-            if not enable:
-                return
             for tid in (3, 4, 2):
                 try:
                     mon.use_tool_id(tid, "sglang.live_update")
@@ -526,43 +533,29 @@ class _RecorderState:
                 self.gap = True
                 raise RuntimeError("No monitoring tool available")
             self.tool_id = tid
-            mon.register_callback(tid, mon.events.PY_START, self.on_start)
-            mon.register_callback(tid, mon.events.PY_RESUME, self.on_start)
-            mon.register_callback(tid, mon.events.PY_RETURN, self.submitted)
-            mon.register_callback(tid, mon.events.CALL, self.on_call)
+            mon.register_callback(tid, events.PY_START, self.on_start)
+            mon.register_callback(tid, events.PY_RESUME, self.on_start)
+            mon.register_callback(tid, events.PY_RETURN, self.submitted)
+            mon.register_callback(tid, events.CALL, self.on_call)
         tid = self.tool_id
-        mon.set_events(tid, (mon.events.PY_START | mon.events.PY_RESUME) if enable else 0)
+        mon.set_events(tid, (events.PY_START | events.PY_RESUME) if enable else 0)
         for code in _SUBMIT:
-            mon.set_local_events(tid, code, mon.events.PY_RETURN if enable else 0)
+            mon.set_local_events(tid, code, events.PY_RETURN if enable else 0)
+        serving = not enable and self.armed and self.role == ProcessRole.RANK
         probing = False
         for code, key in self.codes.items():
-            probe = (
-                not enable
-                and self.armed
-                and self.role == ProcessRole.RANK
-                and key not in self.functions
-                and self.entries[key].mode != "observed"
-            )
-            mon.set_local_events(tid, code, mon.events.PY_START if probe else 0)
+            probe = serving and key not in self.functions and self.entries[key].mode != "observed"
+            mon.set_local_events(tid, code, events.PY_START if probe else 0)
             probing |= probe
         if not enable and not probing:
-            for event in (
-                mon.events.PY_START,
-                mon.events.PY_RESUME,
-                mon.events.PY_RETURN,
-                mon.events.CALL,
-            ):
+            for event in (events.PY_START, events.PY_RESUME, events.PY_RETURN, events.CALL):
                 mon.register_callback(tid, event, None)
             mon.free_tool_id(tid)
             self.tool_id = None
 
     def snapshot(self):
         with self.lock:
-            required = {
-                ProcessRole.RANK: _REQUIRED,
-                ProcessRole.WEIGHT_DAEMON: (Stage.WEIGHTS,),
-            }
-            missing = tuple(s for s in required.get(self.role, ()) if s not in self.completed)
+            missing = tuple(s for s in _REQUIRED_BY_ROLE.get(self.role, ()) if s not in self.completed)
             loaded = {k.split("::")[0] for k in self.functions.keys() | self.entries.keys()}
             for module in sys.modules.copy().values():
                 if isinstance(module, type(sys)):
@@ -732,11 +725,7 @@ def observe_returns(select, callback, *, producers=None, calls=None, probe=None)
     state = _current()
     mon = sys.monitoring
     tid = state.tool_id
-    if (
-        tid is None
-        or not (mon.get_events(tid) & mon.events.PY_START)
-        or state.graph_start is not None
-    ):
+    if tid is None or not (mon.get_events(tid) & mon.events.PY_START) or state.graph_start is not None:
         yield False
         return
     owner = threading.get_ident()

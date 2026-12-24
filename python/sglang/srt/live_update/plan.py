@@ -8,6 +8,7 @@ import json
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
+from itertools import chain
 
 import msgspec
 from sglang.srt.live_update.contracts import (
@@ -24,7 +25,7 @@ from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagno
 from sglang.srt.live_update.differ import diff_source, graph_output_diff
 from sglang.srt.live_update.edit_guard import CONSTRUCTORS
 from sglang.srt.live_update.kernels import KernelAdapter
-from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
+from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord, has_complete_coverage
 from sglang.srt.live_update.source_tree import (
     InvalidSourcePathError,
     SourceTree,
@@ -216,18 +217,20 @@ _MM_INIT = "srt/managers/multimodal_processor.py::import_processors"
 _GRAPH_RPC = "srt/live_update/cuda_graph/rpc.py"
 
 
+def _observed_keys(record):
+    callers = (c for stages in record.functions.values() for c in stages.values())
+    return chain(record.functions, record.registered, record.code_as_data, chain.from_iterable(callers))
+
+
 def _dormant_graph_rpc(records):
-    # Scheduler.handle_rpc_request blocks the standalone graph RPC while this
-    # service owns the undo journal. Its dispatch table exists only on import.
+    # Direct RPC is disabled by the Scheduler. Also check load, grant and caller evidence.
     if not any(r.role == ProcessRole.HTTP for r in records):
         return False
     for r in records:
         if not r.loaded_files or _GRAPH_RPC in r.loaded_files:
             return False
-        callers = (k for stages in r.functions.values() for chain in stages.values() for k in chain)
-        for keys in (r.functions, r.registered, r.code_as_data, r.live_entries or (), callers):
-            if any(k.partition("::")[0] == _GRAPH_RPC for k in keys):
-                return False
+        if any(k.partition("::")[0] == _GRAPH_RPC for k in chain(_observed_keys(r), r.live_entries or ())):
+            return False
     return True
 
 
@@ -246,9 +249,7 @@ def _inactive_processors(tree, changes, records):
         if not r.loaded_files or _MM_INIT in r.functions:
             return set()
         paths.difference_update(r.loaded_files)
-        callers = (key for stages in r.functions.values() for chain in stages.values() for key in chain)
-        for keys in (r.functions, r.registered, r.code_as_data, callers):
-            paths.difference_update(k.partition("::")[0] for k in keys if k.startswith(_PROCESSORS))
+        paths.difference_update(k.partition("::")[0] for k in _observed_keys(r) if k.startswith(_PROCESSORS))
     return paths
 
 
@@ -287,7 +288,7 @@ class _Evidence:
         if any(e[:2] == identity[:2] for e in roster):
             self.errors.append((r.role, r.rank, "duplicate process"))
         roster.add(identity)
-        if r.monitoring_gap or r.coverage_gap or not r.coverage_complete or r.missing:
+        if not has_complete_coverage(r):
             self.errors.append((r.role, r.rank, "coverage gap or missing stage"))
         rank, daemon = r.is_rank, r.role == ProcessRole.WEIGHT_DAEMON
         for key, stages in r.functions.items():
@@ -352,6 +353,9 @@ class _Evidence:
             reasons.append("LU_RESTART_REQUIRED")
         return ob, reasons
 
+    def unavailable(self, ob):
+        return ob.reenter_event_loop and not self.runtime or ob.rebuild_graphs and not self.backend
+
     def entry(self, key, kernel=False):
         """Eligibility is the same for discovery and actual planning."""
         path, symbol = key.split("::", 1)
@@ -374,7 +378,7 @@ class _Evidence:
             reasons.append("LU_RESTART_REQUIRED")
         if (kernel or grant and grant.mode == "observed") and not stages:
             reasons.append("LU_NOT_OBSERVED")
-        if (ob.reenter_event_loop and not self.runtime) or (ob.rebuild_graphs and not self.backend):
+        if self.unavailable(ob):
             reasons.append("LU_RESTART_REQUIRED")
         if reasons:
             ob.require(Level.WARM_RESTART)
@@ -592,25 +596,24 @@ class _Planner:
         if impact is not None:
             impact.update(self.resolved)
         ob = self.ob
-        if ob.reenter_event_loop and not self.e.runtime or ob.rebuild_graphs and not self.e.backend:
-            self.reject(
-                "LU_RESTART_REQUIRED",
-                detail="runtime re-entry or graph rebuild unavailable",
-            )
-        for slot in sorted(self.slots):
+        if self.e.unavailable(ob):
+            self.reject("LU_RESTART_REQUIRED", detail="runtime re-entry or graph rebuild unavailable")
+        slots = tuple(sorted(self.slots))
+        for slot in slots:
             if not all(slot in rank.managed_slots for rank in self.e.ranks):
                 self.reject("LU_DERIVED_STATE", *slot.split("::", 1), detail="unmanaged lazy field")
         if ob.worker_restart and not self.issues:
             self.reject("LU_RESTART_REQUIRED", detail="dependent startup state")
         invalid = any(REFUSAL_CODES[k[0]]["category"] in ("INVALID", "REFRESH") for k in self.issues)
-        fallback = ob.level if ob.level in RESTARTS and not invalid else None
+        level = ob.level
+        fallback = level if level in RESTARTS and not invalid else None
         diagnostics = tuple(diagnostic(*k, fallback) for k in self.issues)
         rerun = ()
-        if ob.level == Level.MODEL_FORWARD:
+        if level == Level.MODEL_FORWARD:
             rerun = (Stage.BACKENDS, Stage.GRAPHS) if ob.rebuild_backends else (Stage.GRAPHS,)
         return Plan(
-            level=ob.level,
-            reset_slots=tuple(sorted(self.slots)),
+            level=level,
+            reset_slots=slots,
             requires_graph_mapping=self.requires_graph_mapping,
             rerun=rerun,
             functions=tuple(self.functions),
@@ -619,7 +622,7 @@ class _Planner:
             **msgspec.to_builtins(ob),
             diagnostics=diagnostics,
             fallback_level=fallback,
-            live_eligible=not diagnostics and ob.level not in RESTARTS,
+            live_eligible=not diagnostics and level not in RESTARTS,
             refused=tuple(self.refused),
             stale=tuple(d.reason for d in diagnostics if d.category == "REFRESH"),
         )

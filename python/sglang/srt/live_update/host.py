@@ -175,7 +175,7 @@ class HttpWorkerSupervisor:
         if sorted(identities) != sorted(self.expected_processes()):
             raise RuntimeError(f"Invalid live process roster {identities}")
         for r in records:
-            if not r.coverage_complete or r.monitoring_gap or r.coverage_gap or r.missing:
+            if not recorder.has_complete_coverage(r):
                 raise RuntimeError(
                     f"Incomplete {r.role}[{r.rank}] evidence: {r.missing}, gap={r.coverage_gap}"
                 )

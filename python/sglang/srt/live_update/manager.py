@@ -142,12 +142,20 @@ class _RankTxn:
     graph_edit: object = None
     graph_payload: tuple | None = None
 
+    def check_bindings(self, resolve):
+        for path, report in self.swaps:
+            swap.verify_installed(resolve(path), report)
+
     def undo(self):
         for adapter, previous, _ in reversed(self.kernels):
             adapter.activate(previous)
             adapter.verify(previous)
         for _, report in reversed(self.swaps):
             swap.rollback(report)
+
+
+def _live_plan(plan):
+    return plan and plan.level in (Level.RUNTIME, Level.MODEL_FORWARD) and evaluate_apply_policy(plan).allowed
 
 
 class RankUpdater:
@@ -195,14 +203,14 @@ class RankUpdater:
         self._tx = _RankTxn(tx_id)
         if not sc.is_fully_idle():
             return self._reply(tx_id, RankStep.QUIESCE, ok=False, busy=True, error="Rank is busy")
-        self._tx.noop = plan is not None and plan.level == Level.SWAP_ONLY
-        graph = plan is not None and plan.level == Level.MODEL_FORWARD
-        if graph or (plan and plan.level == Level.RUNTIME):
+        level = plan.level if plan is not None else None
+        self._tx.noop = level == Level.SWAP_ONLY
+        graph = level == Level.MODEL_FORWARD
+        if graph or level == Level.RUNTIME:
             if restore_epoch:
                 if not self._last or self._last.id != restore_epoch or self._last.plan != plan:
                     raise RuntimeError("Lost rank undo journal")
-                for path, report in self._last.swaps:
-                    swap.verify_installed(self._resolve(path), report)
+                self._last.check_bindings(self._resolve)
                 for adapter, _, builds in self._last.kernels:
                     adapter.verify(builds)
             self._tx.signature = sc.capture_model_signature()
@@ -239,12 +247,10 @@ class RankUpdater:
                 raise RuntimeError(f"Missing live module: {path}")
             if b := triton.get(path):
                 self.adapters[b.family].verify_baseline(module, old[path], b.symbols)
-            if tx.plan.requires_graph_mapping:
-                if not tx.graph_edit:
-                    raise RuntimeError("Missing verified graph edit")
-                report = swap.apply(module, old[path], files[path], verified_path=path)
-            else:
-                report = swap.apply(module, old[path], files[path])
+            if tx.plan.requires_graph_mapping and not tx.graph_edit:
+                raise RuntimeError("Missing verified graph edit")
+            verified = path if tx.plan.requires_graph_mapping else None
+            report = swap.apply(module, old[path], files[path], verified_path=verified)
             tx.swaps.append((path, report))
         for family in sorted(families):
             adapter = self.adapters[family]
@@ -257,11 +263,7 @@ class RankUpdater:
 
     def _mutate(self, tx, step, plan, old, files, builds, epoch):
         sc = self._scheduler
-        if (
-            not plan
-            or plan.level not in (Level.RUNTIME, Level.MODEL_FORWARD)
-            or not evaluate_apply_policy(plan).allowed
-        ):
+        if not _live_plan(plan):
             raise RuntimeError("Invalid live plan")
         tx.plan = plan
         tx.reversing = step in (RankStep.UNDO, RankStep.GRAPH_UNDO, RankStep.FAST_UNDO)
@@ -283,16 +285,7 @@ class RankUpdater:
             if plan.invalidate_graph_archive:
                 sc.invalidate_cuda_graph_archive()
         if tx.reversing:
-            # On a rejected commit the inverse is in the open transaction.
-            journal = tx if step == RankStep.FAST_UNDO else self._last
-            if not journal or journal.plan != plan or epoch and epoch != journal.id:
-                raise RuntimeError("Lost rank undo journal")
-            if reuse:
-                if journal.graph_edit is None:
-                    raise RuntimeError("Missing graph undo receipt")
-                journal.graph_edit.undo(sc.runner)
-            journal.undo()
-            tx.kernels.clear()  # undo verified the old bindings; the candidate is gone.
+            self._undo(tx, step, epoch, reuse)
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(graph=graph, slots=plan.reset_slots)
@@ -310,6 +303,18 @@ class RankUpdater:
                 raise stages.WeightCorruptedError("Stash does not match active model")
         return self._verified(tx)
 
+    def _undo(self, tx, step, epoch, reuse):
+        # On a rejected commit the inverse is in the open transaction.
+        journal = tx if step == RankStep.FAST_UNDO else self._last
+        if not journal or journal.plan != tx.plan or epoch and epoch != journal.id:
+            raise RuntimeError("Lost rank undo journal")
+        if reuse:
+            if journal.graph_edit is None:
+                raise RuntimeError("Missing graph undo receipt")
+            journal.graph_edit.undo(self._scheduler.runner)
+        journal.undo()
+        tx.kernels.clear()  # undo verified the old bindings; the candidate is gone.
+
     def _retire_graphs(self, tx, epoch):
         sc = self._scheduler
         if tx.plan.invalidate_graph_archive:
@@ -321,6 +326,13 @@ class RankUpdater:
         else:
             sc.stash_cuda_graphs(epoch, tx.signature)
 
+    def _check_scheduler(self, tx):
+        if self.raw:
+            after = stages.capture_scheduler_invariants(self.raw)
+            stages.verify_scheduler_invariants(
+                tx.invariants, after, graph_changed=tx.plan.level == Level.MODEL_FORWARD
+            )
+
     def _verified(self, tx):
         # Shared by rebuild and graph-stash restore. Neither path may skip
         # validating the derived state that can survive into the next request.
@@ -329,9 +341,7 @@ class RankUpdater:
         else:
             self.resets.verify(tx.resource_generation)
         graph = tx.plan.level == Level.MODEL_FORWARD
-        if self.raw:
-            after = stages.capture_scheduler_invariants(self.raw)
-            stages.verify_scheduler_invariants(tx.invariants, after, graph_changed=graph)
+        self._check_scheduler(tx)
         for adapter, _, builds in tx.kernels:
             adapter.verify(builds)
         if tx.phase != RankStep.REBUILD_AND_VERIFY:
@@ -348,15 +358,12 @@ class RankUpdater:
                 tx.undo()
                 generation = self.resets.run_resets(graph=False, slots=tx.plan.reset_slots)
                 self.resets.verify(generation)
-                if self.raw:
-                    stages.verify_scheduler_invariants(
-                        tx.invariants, stages.capture_scheduler_invariants(self.raw), graph_changed=False
-                    )
+                self._check_scheduler(tx)
                 self._scheduler.verify_model_signature(tx.signature)
         else:
-            if not tx.noop and tx.phase != RankStep.REBUILD_AND_VERIFY:
-                raise RuntimeError("Finalize without verification")
             if not tx.noop:
+                if tx.phase != RankStep.REBUILD_AND_VERIFY:
+                    raise RuntimeError("Finalize without verification")
                 self.resets.require_verified(tx.resource_generation)
             if retire_epoch:
                 # The coordinator retires the same superseded slot on every rank.
@@ -389,8 +396,7 @@ class RankUpdater:
                 and self._scheduler.is_fully_idle()
                 and self._scheduler.matching_graph_epoch(tx.signature) == tx.id
             ):
-                for path, report in tx.swaps:
-                    swap.verify_installed(self._resolve(path), report)
+                tx.check_bindings(self._resolve)
                 tx.phase = step
                 return {"stashed_graph_epoch": tx.id}
             return {}
@@ -400,10 +406,8 @@ class RankUpdater:
             from sglang.srt.live_update.graph_bridge import prepare
 
             plan, old, files, builds, _ = payload
-            if (
-                plan.level != Level.MODEL_FORWARD
-                or not evaluate_apply_policy(plan).allowed
-                or not self._scheduler.graph_reuse_enabled()
+            if not (
+                plan.level == Level.MODEL_FORWARD and _live_plan(plan) and self._scheduler.graph_reuse_enabled()
             ):
                 raise RuntimeError("Unexpected graph proposal")
             validate_kernel_builds(builds)
@@ -506,6 +510,11 @@ def _remaining(end):
 
 def _inventory(records):
     return tuple(sorted({k for r in records if r.is_rank for k in r.loaded_kernels}))
+
+
+def _rank_payload(change):
+    u = change.prepared
+    return dict(plan=u.plan, old_files=change.old, files=change.new, kernel_builds=u.kernel_builds)
 
 
 def _patch(files):
@@ -659,31 +668,24 @@ class LiveUpdateManager:
     def _recheck(self, change, replies):
         if tuple(self.host.expected_processes()) != change.roster:
             raise _Failure("stale_prepare")
-        fresh = [r.record for r in replies]
-        if any(
-            not rec
-            or (rec.rank, rec.pid, rec.generation) != (r.rank, r.pid, r.generation)
-            or not rec.is_rank
-            or not rec.coverage_complete
-            or rec.missing
-            or rec.monitoring_gap
-            or rec.coverage_gap
-            for r, rec in zip(replies, fresh)
-        ):
-            raise _Failure("refresh", "Invalid quiesced evidence")
+        fresh = []
+        for reply in replies:
+            rec = reply.record
+            if (
+                not rec or not rec.is_rank or not recorder.has_complete_coverage(rec)
+                or (rec.rank, rec.pid, rec.generation) != (reply.rank, reply.pid, reply.generation)
+            ):
+                raise _Failure("refresh", "Invalid quiesced evidence")
+            fresh.append(rec)
         records = [r for r in change.records if not r.is_rank] + self._records(fresh)
         old = change.prepared
         if change.undo_id and not change.restart:
             if not undo_covered(old.plan, change.old, change.impact, records, change.roster):
                 raise _Failure("stale_history", "Undo no longer covers observed dependencies")
             return
+        impact = None if change.undo_id else change.impact
         checked = self._preview(
-            change.new,
-            change.roster,
-            records,
-            change.epoch,
-            change.force,
-            None if change.undo_id else change.impact,
+            change.new, change.roster, records, change.epoch, change.force, impact
         ).prepared
         if change.undo_id:
             # A restart discarded the workers' undo journals. Replan the inverse
@@ -705,10 +707,7 @@ class LiveUpdateManager:
         if change.restart or change.undo_id or u.plan.level != Level.MODEL_FORWARD:
             return ""
         if all(r.graph_action == "ready" for r in votes):
-            decisions = self._step(
-                change, RankStep.GRAPH_PLAN, end, plan=u.plan, old_files=change.old,
-                files=change.new, kernel_builds=u.kernel_builds,
-            )
+            decisions = self._step(change, RankStep.GRAPH_PLAN, end, **_rank_payload(change))
             actions = {r.graph_action for r in decisions}
             if (
                 actions == {"keep"}
@@ -727,9 +726,7 @@ class LiveUpdateManager:
     def _run_live(self, change, votes, end, graph_action):
         u = change.prepared
         graph = u.plan.level == Level.MODEL_FORWARD
-        payload = dict(
-            plan=u.plan, old_files=change.old, files=change.new, kernel_builds=u.kernel_builds
-        )
+        payload = _rank_payload(change)
         step = RankStep.UNDO if change.undo_id else RankStep.SWAP_AND_FLUSH
         action = "recapture"
         if graph and change.undo_id:
@@ -738,11 +735,10 @@ class LiveUpdateManager:
             elif change.stash and all(r.stashed_graph_epoch == change.stash for r in votes):
                 payload["stash_epoch"] = change.stash
                 action = "restore"
-        elif graph:
-            if graph_action:
-                action, step, payload = graph_action, RankStep.GRAPH_APPLY, {}
-            if action == "recapture" and all(r.can_stash_graphs for r in votes):
-                change.stash = payload["stash_epoch"] = u.tx_id
+        elif graph and graph_action:
+            action, step, payload = graph_action, RankStep.GRAPH_APPLY, {}
+        elif graph and all(r.can_stash_graphs for r in votes):
+            change.stash = payload["stash_epoch"] = u.tx_id
         results = self._step(change, step, end, **payload)
         if not change.undo_id or graph and action == "recapture":
             results = self._step(change, RankStep.REBUILD_AND_VERIFY, end)
@@ -844,13 +840,8 @@ class LiveUpdateManager:
         u = change.prepared
         self.state = EngineState.UPDATING
         try:
-            votes = self._step(
-                change,
-                RankStep.QUIESCE,
-                end,
-                plan=u.plan,
-                stash_epoch="" if change.restart else change.undo_id,
-            )
+            epoch = "" if change.restart else change.undo_id
+            votes = self._step(change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=epoch)
             self._recheck(change, votes)
             graph_action = self._graph_vote(change, votes, end)
             _remaining(end)
@@ -923,6 +914,12 @@ class LiveUpdateManager:
             stash=change.stash,
         )
 
+    def _refresh_observers(self, change, end):
+        # QUIESCE supplies rank evidence without an extra TP-wide SNAPSHOT.
+        observe = getattr(self.host, "collect_observers", self.host.collect_records)
+        change.records = observe(deadline_s=_remaining(end))
+        return change
+
     def _select(self, phase, tx_id, files, target, epoch, force, end):
         if tx_id:
             if not self.pending or tx_id != self.pending.prepared.tx_id:
@@ -932,17 +929,12 @@ class LiveUpdateManager:
                 return None
             if epoch and epoch != self.pending.epoch:
                 raise _Failure("stale_prepare")
-            # The imminent QUIESCE supplies fresh rank records. Refresh the
-            # other observers too, without an extra TP-wide SNAPSHOT barrier.
-            observe = getattr(self.host, "collect_observers", self.host.collect_records)
-            self.pending.records = observe(deadline_s=_remaining(end))
-            return self.pending
+            return self._refresh_observers(self.pending, end)
         if phase == Phase.ROLLBACK:
             roster = tuple(self.host.expected_processes())
             change = self._inverse(roster, [])
             if any(role != ProcessRole.RANK for role, *_ in roster):
-                observe = getattr(self.host, "collect_observers", self.host.collect_records)
-                change.records = observe(deadline_s=_remaining(end))
+                return self._refresh_observers(change, end)
             return change
         roster, records = self._snapshot(end)
         if target and target != self.digest:
@@ -991,15 +983,14 @@ class LiveUpdateManager:
         if not change:
             return {"tx_id": tx_id}
         self.current = change.prepared
-        if phase == Phase.CHECK:
-            decision = evaluate_apply_policy(self.current.plan, True)
-            if not decision.allowed:
-                raise _Failure(decision.action)
-            return {}
         if not change.undo_id:
-            decision = evaluate_apply_policy(self.current.plan, fallback or phase == Phase.RESTART)
+            can_restart = phase in (Phase.CHECK, Phase.RESTART) or fallback
+            decision = evaluate_apply_policy(self.current.plan, can_restart)
             if not decision.allowed:
-                raise _Failure(decision.action, self.current.plan.level.value)
+                detail = "" if phase == Phase.CHECK else self.current.plan.level.value
+                raise _Failure(decision.action, detail)
+            if phase == Phase.CHECK:
+                return {}
             change.restart = phase == Phase.RESTART or decision.action == "restart"
         if deadline_s is None:
             if change.restart:
@@ -1027,12 +1018,8 @@ class LiveUpdateManager:
             raise _Failure("bad_request", "Invalid deadline")
         if tx_id and (files is not None or phase not in (Phase.COMMIT, Phase.ROLLBACK)):
             raise _Failure("bad_request", "Unexpected transaction payload")
-        if (
-            (target_digest or force_reload_weights)
-            and phase != Phase.RESTART
-            or target_digest
-            and files is not None
-        ):
+        restart_flags = target_digest or force_reload_weights
+        if (restart_flags and phase != Phase.RESTART) or (target_digest and files is not None):
             raise _Failure("bad_request", "Unexpected restart payload")
         if phase in (Phase.ROLLBACK, Phase.CAPABILITIES) and files is not None:
             raise _Failure("bad_request", "Unexpected source files")
@@ -1051,13 +1038,7 @@ class LiveUpdateManager:
     ):
         start = time.monotonic()
         if phase == Phase.STATUS:
-            if (
-                tx_id
-                or files is not None
-                or target_digest
-                or force_reload_weights
-                or allow_fallback is not False
-            ):
+            if tx_id or files is not None or target_digest or force_reload_weights or allow_fallback is not False:
                 return LiveUpdateReply(success=False, error_code="bad_request", tree_digest=self.digest)
             return LiveUpdateReply(success=True, status=self.status(), tree_digest=self.digest)
         if not self.lock.acquire(blocking=False):
@@ -1072,16 +1053,8 @@ class LiveUpdateManager:
             if not self.is_unhealthy:
                 self.state = EngineState.PREPARING
             result = self._run(
-                phase,
-                base_digest,
-                target_digest,
-                tx_id,
-                files,
-                allow_fallback,
-                capability_epoch,
-                force_reload_weights,
-                start,
-                deadline_s,
+                phase, base_digest, target_digest, tx_id, files, allow_fallback,
+                capability_epoch, force_reload_weights, start, deadline_s,
             )
         except _Failure as exc:
             code, message = exc.code, str(exc)
@@ -1136,12 +1109,8 @@ class LiveUpdateManager:
         self, base_digest="", target_digest="", files=None, deadline_s=None, force_reload_weights=False
     ):
         return self.execute(
-            Phase.RESTART,
-            base_digest,
-            target_digest,
-            files=files,
-            deadline_s=deadline_s,
-            force_reload_weights=force_reload_weights,
+            Phase.RESTART, base_digest, target_digest, files=files,
+            deadline_s=deadline_s, force_reload_weights=force_reload_weights,
         )
 
     def capabilities(self, deadline_s=30.0):

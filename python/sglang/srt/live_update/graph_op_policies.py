@@ -93,23 +93,19 @@ def _make_nonzero_scratch_leaf(leaf):
 
 
 def _samples(sites):
-    """One independent scratch call per layout. Validate aliases before deduplication."""
-    from sglang.srt.live_update.cuda_graph.recording import (
-        _argument_signature,
-        _map_argument,
-    )
+    """Validate every site before sharing test inputs across identical layouts."""
+    from sglang.srt.live_update.cuda_graph.capture import _warmup_key
+    from sglang.srt.live_update.cuda_graph.recording import _map_argument
+
+    def scratch(value):
+        return _map_argument(value, _make_nonzero_scratch_leaf)
 
     seen = set()
     for site in sites:
-        key = _argument_signature((site.args, sorted(site.kwargs.items())))
+        key = _warmup_key(site)
         if key not in seen:
             seen.add(key)
-            args = _map_argument(site.args, _make_nonzero_scratch_leaf)
-            kwargs = {
-                k: _map_argument(v, _make_nonzero_scratch_leaf)
-                for k, v in site.kwargs.items()
-            }
-            yield site, args, kwargs
+            yield site, scratch(site.args), {k: scratch(v) for k, v in site.kwargs.items()}
 
 
 _FATAL_CUDA_TOKENS = (
@@ -128,46 +124,10 @@ def _reraise_if_fatal(exc: BaseException) -> None:
         raise exc
 
 
-def _same_activation_arg_layout(
-    old_fn: Callable,
-    new_fn: Callable,
-    x: Any,
-    out: Any,
-    op_name: str,
-) -> bool:
-    """Verify old & new dense activation launchers emit identical normalized argument bytes
-    BEFORE any repointed canary launch (prevents NULL/corrupt writes on same-size ABI swaps)."""
-    import torch
+def _silu_rounding_tables_active():
+    from sglang.srt.live_update.stages import rounding_tables
 
-    from sglang.srt.live_update.cuda_graph import arguments, driver
-    from sglang.srt.live_update.cuda_graph.registry import get_registry
-
-    slots = {int(x.data_ptr()): 0, int(out.data_ptr()): 1}
-
-    def _cap_norm(fn: Callable):
-        g = torch.cuda.CUDAGraph(keep_graph=True)
-        with get_registry().suspended(), torch.cuda.graph(g):
-            fn(x, out, op_name)
-        nodes = driver.kernel_nodes(driver.as_graph(g.raw_cuda_graph()))
-        if len(nodes) != 1:
-            return None
-        # Copy argument bytes BEFORE `g` goes out of scope (driver owns kernelParams!).
-        return arguments.OwnedArgs(nodes[0]).normalized(slots)
-
-    try:
-        norm_old = _cap_norm(old_fn)
-        norm_new = _cap_norm(new_fn)
-        return norm_old is not None and norm_old == norm_new
-    except Exception as exc:
-        _reraise_if_fatal(exc)
-        return False
-
-
-def _silu_rounding_tables_active() -> bool:
-    import sys
-
-    act_mod = sys.modules.get("sglang.kernels.ops.activation.activation")
-    tables = getattr(act_mod, "_silu_rounding_tables", None)
+    tables = rounding_tables()
     return isinstance(tables, dict) and bool(tables)
 
 
@@ -189,77 +149,76 @@ def _relaunch(nodes, sites, old_fn, new_fn, communication, output):
         if output == 1:  # Dense activation uses argument 1 as the output.
             rows, cols = site.args[0].shape[:2]
             labels.append(f"{rows}x{cols}")
+    swap = OpSwap(op=op, communication=communication)
     try:
-        swap = verify_op_swap(
-            OpSwap(op=op, communication=communication),
-            old_fn,
-            new_fn,
-            samples,
-            labels=labels,
-        )
-        if _verified(swap):
-            return [swap], {op: new_fn}
+        checked = verify_op_swap(swap, old_fn, new_fn, samples, labels=labels)
+        if _verified(checked):
+            return [checked], {op: new_fn}
     except _PROBE_ERRORS as exc:
         _reraise_if_fatal(exc)
     return None, {}
 
 
+def _same_activation_arg_layout(old_fn, new_fn, x, out, op_name):
+    """Compare normalized launch bytes before a repointed kernel can write to scratch."""
+    import torch
+    from sglang.srt.live_update.cuda_graph import arguments, driver, registry
+
+    slots = {int(x.data_ptr()): 0, int(out.data_ptr()): 1}
+
+    def layout(fn):
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with registry.get_registry().suspended(), torch.cuda.graph(graph):
+            fn(x, out, op_name)
+        nodes = driver.kernel_nodes(driver.as_graph(graph.raw_cuda_graph()))
+        if len(nodes) == 1:
+            # Copy kernelParams while graph still owns them.
+            return arguments.OwnedArgs(nodes[0]).normalized(slots)
+
+    try:
+        old, new = layout(old_fn), layout(new_fn)
+        return old is not None and old == new
+    except Exception as exc:
+        _reraise_if_fatal(exc)
+        return False
+
+
 def _activation_swap(sid, old_fn, new_fn, mode, dtype, shapes, captured, communication):
+    import torch
+    from sglang.srt.live_update.cuda_graph import driver
     from sglang.srt.live_update.cuda_graph.kernel_swap import (
-        activation_calls,
-        swap_from_probes,
-        verify_activation_shapes,
+        activation_calls, swap_from_probes, verify_activation_shapes,
     )
 
     def calls(rows, cols):
         return activation_calls(old_fn, new_fn, dtype, rows, cols, mode)
 
-    def layout(x):
+    def compatible(x):
         out = x.new_empty((x.shape[0], x.shape[1] // 2))
         return _same_activation_arg_layout(old_fn, new_fn, x, out, mode)
 
-    # Infer a launch override from recorded calls only. Each verified shape
-    # gets its own ABI check before any repointed kernel can write to scratch.
-    pairs = [calls(r, c) for r, c in sorted(shapes)]
+    # Infer only from recorded calls. The verifier also probes additional live shapes.
+    pairs = [calls(*shape) for shape in sorted(shapes)]
     swap = swap_from_probes(
-        [old for _, old, _ in pairs],
-        [new for _, _, new in pairs],
-        communication=communication,
-        infer_launch=True,
-        pdl_safe=True,
+        [old for _, old, _ in pairs], [new for _, _, new in pairs],
+        communication=communication, infer_launch=True, pdl_safe=True,
     )
-    if swap.old.func not in captured:
+    src, dst = swap.old.func, swap.new.func
+    if src not in captured:
         return None
-    # Retain the eager diagnostic and first-sample ABI check before testing
-    # additional captured shapes. A changed result can be intentional.
-    import torch
-
-    from sglang.srt.live_update.cuda_graph import driver
-
     x, old, new = calls(*min(shapes))
     a, b = old(), new()
     torch.cuda.synchronize()
     logger.info(
-        "live_update dense_activation probe: sid=%s op=%s old_func=%#x(mod=%#x) new_func=%#x(mod=%#x) max_diff=%.6g",
-        sid,
-        mode,
-        swap.old.func,
-        driver.func_module(swap.old.func),
-        swap.new.func,
-        driver.func_module(swap.new.func),
+        "live_update dense_activation probe: sid=%s op=%s old_func=%#x(mod=%#x) "
+        "new_func=%#x(mod=%#x) max_diff=%.6g",
+        sid, mode, src, driver.func_module(src), dst, driver.func_module(dst),
         (a.float() - b.float()).abs().max().item(),
     )
-    if swap.old.func == swap.new.func or not _same_activation_arg_layout(
-        old_fn, new_fn, x, a, mode
-    ):
+    if src == dst or not _same_activation_arg_layout(old_fn, new_fn, x, a, mode):
         return None
     return verify_activation_shapes(
-        swap,
-        captured[swap.old.func],
-        shapes,
-        calls,
-        check_layout=layout,
-        serialize_on_refusal=True,
+        swap, captured[src], shapes, calls, check_layout=compatible, serialize_on_refusal=True,
     )
 
 
@@ -282,14 +241,7 @@ def _dense_swaps(sid, nodes, sites, old_fn, new_fn, communication):
     for mode, dtype in sorted(modes, key=lambda key: (key[0], str(key[1]))):
         try:
             swap = _activation_swap(
-                sid,
-                old_fn,
-                new_fn,
-                mode,
-                dtype,
-                modes[mode, dtype],
-                captured,
-                communication,
+                sid, old_fn, new_fn, mode, dtype, modes[mode, dtype], captured, communication
             )
         except _PROBE_ERRORS as exc:
             _reraise_if_fatal(exc)
@@ -319,13 +271,8 @@ def _plain_rmsnorm(site):
 
 
 def build_dense_activation_swaps(
-    *,
-    sid: str,
-    old_module: Any,
-    new_module: Any,
-    old_modules: set[int],
-    active_entries: Sequence[Any],
-    communication: KernelCommunication,
+    *, sid: str, old_module: Any, new_module: Any, old_modules: set[int],
+    active_entries: Sequence[Any], communication: KernelCommunication,
 ) -> _Result:
     """Use a verified repoint first, then a verified relaunch, else recapture."""
     if _silu_rounding_tables_active():
@@ -342,13 +289,8 @@ def build_dense_activation_swaps(
 
 
 def build_rmsnorm_swaps(
-    *,
-    sid: str,
-    old_module: Any,
-    new_module: Any,
-    old_modules: set[int],
-    active_entries: Sequence[Any],
-    communication: KernelCommunication,
+    *, sid: str, old_module: Any, new_module: Any, old_modules: set[int],
+    active_entries: Sequence[Any], communication: KernelCommunication,
 ) -> _Result:
     """Only the plain, non-aliasing six-argument export can be relaunched."""
     nodes, sites = _inventory(sid, active_entries, old_modules)
@@ -364,14 +306,8 @@ def build_rmsnorm_swaps(
 
 
 def build_cuda_jit_graph_swaps(
-    *,
-    sid: str,
-    manifest: Any,
-    old_module: Any,
-    new_module: Any,
-    old_modules: set[int],
-    active_entries: Sequence[Any],
-    communication: KernelCommunication,
+    *, sid: str, manifest: Any, old_module: Any, new_module: Any, old_modules: set[int],
+    active_entries: Sequence[Any], communication: KernelCommunication,
 ) -> _Result:
     """Only an explicit empty mapping certifies that the old module is unused."""
     if communication is not _LOCAL:
@@ -386,12 +322,8 @@ def build_cuda_jit_graph_swaps(
         nodes, sites = _inventory(sid, active_entries, old_modules)
         return (None if nodes or sites else []), {}
     return build(
-        sid=sid,
-        old_module=old_module,
-        new_module=new_module,
-        old_modules=old_modules,
-        active_entries=active_entries,
-        communication=communication,
+        sid=sid, old_module=old_module, new_module=new_module,
+        old_modules=old_modules, active_entries=active_entries, communication=communication,
     )
 
 
@@ -420,21 +352,12 @@ def build_triton_stage_swap(
     ):
         return None, {}
     samples = [(args, kwargs) for _, args, kwargs in _samples(sites)]
+    stage = OpSwap(
+        op=op_id, communication=_LOCAL, pdl_safe=False,
+        covered_kernel_paths=tuple(covered_kernel_paths), covered_functions=tuple(covered_functions),
+    )
     try:
-        swap = verify_stage_swap(
-            OpSwap(
-                op=op_id,
-                communication=KernelCommunication.LOCAL,
-                pdl_safe=False,
-                covered_kernel_paths=tuple(covered_kernel_paths),
-                covered_functions=tuple(covered_functions),
-            ),
-            old_fn,
-            new_fn,
-            samples,
-        )
+        swap = verify_stage_swap(stage, old_fn, new_fn, samples)
     except (GraphUpdateRefused, ValueError, RuntimeError, TypeError):
         return None, {}
-    if not _verified(swap):
-        return None, {}
-    return swap, {op_id: new_fn}
+    return (swap, {op_id: new_fn}) if _verified(swap) else (None, {})

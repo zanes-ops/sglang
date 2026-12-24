@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 
 import msgspec
-from sglang.srt.live_update.cuda_graph import forward, registry
+from sglang.srt.live_update.cuda_graph import driver, forward, registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
@@ -29,20 +29,17 @@ def recapture_policy():
     from sglang.srt.live_update.cuda_graph.route_warp import is_local_route_warp
     from sglang.srt.live_update.cuda_jit_adapter import _RUNTIME
     from sglang.srt.live_update.graph_op_policies import classify_cuda_jit_communication
-
-    # New bindings discovered during capture default to full recording.
+    # Bindings first encountered during capture still require full recording.
     with _RUNTIME.lock:
         active = tuple(_RUNTIME.active.items())
-    return registry.use_only(
-        frozenset(
-            f"cuda_jit/{sid}/{name}"
-            for sid, binding in active
-            if classify_cuda_jit_communication(binding.manifest)
-            is not KernelCommunication.LOCAL
-            and not is_local_route_warp(binding.manifest)
-            for name in binding.manifest.exports
-        )
+    usage_only = frozenset(
+        f"cuda_jit/{sid}/{name}"
+        for sid, binding in active
+        if classify_cuda_jit_communication(binding.manifest) is not KernelCommunication.LOCAL
+        and not is_local_route_warp(binding.manifest)
+        for name in binding.manifest.exports
     )
+    return registry.use_only(usage_only)
 
 
 def serving_ids(runner):
@@ -100,7 +97,6 @@ class GraphEdit:
 
 def _jit_modules(sites, previous, candidate):
     """Anchor an unrecorded build independently of the Python call sites."""
-    from sglang.srt.live_update.cuda_graph import driver
     from sglang.srt.live_update.cuda_jit_adapter import _GraphLibraries
     from sglang.srt.live_update.graph_op_policies import classify_cuda_jit_communication
 
@@ -128,7 +124,7 @@ def _jit_modules(sites, previous, candidate):
 def _native(adapter, builds, entries):
     """Check all recorded sites, including regions, before selecting a swap policy."""
     from sglang.srt.live_update import graph_op_policies as policies
-    from sglang.srt.live_update.cuda_graph import driver, route_warp
+    from sglang.srt.live_update.cuda_graph import route_warp
 
     driver.forget_functions()
     swaps, launchers, unused = [], {}, set()
@@ -171,8 +167,8 @@ def _native(adapter, builds, entries):
 def _map(adapter, plan, old, new, builds, entries):
     if len(new) != 1 or old.keys() != new.keys():
         raise GraphUpdateRefused("need one complete source mapping")
-    path = next(iter(new))
-    if not old[path] or not new[path]:
+    path, source = next(iter(new.items()))
+    if not old[path] or not source:
         raise GraphUpdateRefused("missing old or new source")
     if builds and all(b.family == "cuda_jit" for b in builds):
         if plan.kernel_paths != (path,) or plan.functions:
@@ -181,34 +177,25 @@ def _map(adapter, plan, old, new, builds, entries):
         return swaps, launchers, (), unused
     if builds:
         from sglang.srt.live_update.cuda_graph.triton_moe import (
-            MOE_PATH,
-            build_triton_moe_swaps,
-            staged_moe_kernels,
+            MOE_PATH, build_triton_moe_swaps, staged_moe_kernels,
         )
 
         if (
-            path != MOE_PATH
-            or len(builds) != 1
-            or builds[0].family != "triton.jit"
-            or builds[0].name != path
-            or plan.functions or plan.kernel_paths != (path,)
+            path != MOE_PATH or len(builds) != 1 or builds[0].family != "triton.jit"
+            or builds[0].name != path or plan.functions or plan.kernel_paths != (path,)
         ):
             raise GraphUpdateRefused("no verified adapter for this kernel change")
-        before, after = old[path].encode(), new[path].encode()
+        before, after = old[path].encode(), source.encode()
         with staged_moe_kernels(before, after, path, builds[0].digest) as candidate:
             swaps, owners = build_triton_moe_swaps(
-                path=path,
-                old_source=before,
-                new_source=after,
-                candidate=candidate,
-                entries=entries,
-                communication=KernelCommunication.LOCAL,
+                path=path, old_source=before, new_source=after, candidate=candidate,
+                entries=entries, communication=KernelCommunication.LOCAL,
             )
         return swaps, {}, tuple(owners.values()), ()
     keys = [f.function for f in plan.functions]
     if plan.kernel_paths or not keys or any(k.partition("::")[0] != path for k in keys):
         raise GraphUpdateRefused("incomplete forward edit")
-    pairs = forward.source_swaps(keys, old[path], new[path], entries)
+    pairs = forward.source_swaps(keys, old[path], source, entries)
     launchers = {getattr(s, "op", None) or s.region: fn for s, fn in pairs}
     if len(launchers) != len(pairs):
         raise GraphUpdateRefused("ambiguous launchers")

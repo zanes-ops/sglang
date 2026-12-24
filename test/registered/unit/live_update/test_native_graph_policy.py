@@ -423,3 +423,12 @@ def test_triton_helper_keeps_integer_and_failed_probes_out(monkeypatch):
     site.args = (0.5,)
     assert build() == (None, {})
     assert tested == ["stage"]
+
+
+def test_activation_policy_keeps_its_callers_in_the_undo_check(sources):
+    impact = set()
+    assert preview(sources, ACT, records(), impact).live_eligible
+    # A qualified name can disappear behind an instance call even if the
+    # current rank vote still selects the same level.
+    assert (POLICY, "build_dense_activation_swaps", False) in impact
+    assert (POLICY, "_dense_swaps", False) in impact

@@ -149,10 +149,7 @@ def _imports(old, new, functions, issues, local=False, helper_callers=None):
             name, module, attr, aliased = binding
             users = _uses(old, new, name, functions)
             if users and helper_callers:
-                expanded = []
-                for u in users:
-                    expanded.extend(helper_callers.get(u, (u,)))
-                users = tuple(dict.fromkeys(expanded))
+                users = tuple(dict.fromkeys(c for u in users for c in helper_callers.get(u, (u,))))
             if not users or module.startswith(".") or name == "*" or module == "__future__":
                 issues.append((code, name))
             else:
@@ -281,12 +278,16 @@ def _branch_safe(name, old, new):
     return True
 
 
+def _unique_functions(root):
+    # Every repeated qualified name is ambiguous, including a third definition.
+    definitions = {}
+    for name, fn in _functions(root):
+        definitions[name] = None if name in definitions else fn
+    return {name: fn for name, fn in definitions.items() if fn is not None}
+
+
 def _compare(old, new, aliases, issues):
-    left, right = dict(_functions(old)), dict(_functions(new))
-    for root, definitions in ((old, left), (new, right)):
-        for name, fn in _functions(root):
-            if definitions.get(name) is not fn:
-                definitions.pop(name, None)
+    left, right = _unique_functions(old), _unique_functions(new)
     symbols, changed, kernels, kernel_symbols, imports = [], {}, [], [], []
     for name in dict.fromkeys((*left, *right)):
         a, b = left.get(name), right.get(name)
@@ -310,20 +311,21 @@ def _compare(old, new, aliases, issues):
         if opaque or not _branch_safe(name, a, b):
             failures.append("LU_OPAQUE_TARGET")
         issues.extend((code, name) for code in failures)
-        if not failures:
-            if family:
-                kernels.append((name, family))
-            else:
-                count = len(issues)
-                imports.extend(_imports(a, b, {name: b}, issues, local=True))
-                if len(issues) == count:
-                    changed[name] = b
+        if failures:
+            continue
+        if family:
+            kernels.append((name, family))
+            continue
+        count = len(issues)
+        imports.extend(_imports(a, b, {name: b}, issues, local=True))
+        if len(issues) == count:
+            changed[name] = b
 
     return left, right, symbols, changed, kernels, kernel_symbols, imports
 
 
 def _helpers(old, new, left, right, changed, aliases, issues):
-    helpers, added = [], []
+    helpers, added = {}, []
     for name in sorted(right.keys() - left.keys()) if old is not None else ():
         fn = right[name]
         if (
@@ -340,7 +342,7 @@ def _helpers(old, new, left, right, changed, aliases, issues):
             and (users := _uses(old, new, name, changed, helper=True))
         ):
             added.append(AddedFunction(qualname=name, callers=users))
-            helpers.append(fn)
+            helpers[name] = fn
         else:
             issues.append(("LU_NEW_HELPER", name))
     return helpers, added
@@ -390,13 +392,13 @@ def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> Fil
         old if old_src is not None else None, new, left, right, changed, aliases, issues
     )
     if old_src is not None and new_src is not None:
-        helper_fns = {a.qualname: h for a, h in zip(added, helpers)}
         helper_callers = {a.qualname: a.callers for a in added}
-        imports.extend(_imports(old, new, {**changed, **helper_fns}, issues, helper_callers=helper_callers))
+        imports.extend(_imports(old, new, changed | helpers, issues, helper_callers=helper_callers))
     extra = {i.bound_name for i in imports if not i.local}
-    structural = _layout(old, left) != _layout(new, right, helpers, extra)
+    structural = _layout(old, left) != _layout(new, right, helpers.values(), extra)
     if structural and old_src is not None and new_src is not None:
         issues.append(("LU_LAYOUT_CHANGED", ""))
+    accepted = changed.keys() | dict(kernels).keys()
     return FileDiff(
         added=tuple(added),
         imports=tuple(imports),
@@ -404,7 +406,7 @@ def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> Fil
         kernel_functions=tuple(kernels),
         structural=structural,
         refused=tuple(f"{name or '<file>'}: {code}" for code, name in issues),
-        refused_functions=tuple(n for n in symbols if n not in changed and n not in dict(kernels)),
+        refused_functions=tuple(n for n in symbols if n not in accepted),
         kernel_symbols=tuple(kernel_symbols),
         issues=tuple(issues),
         symbols=tuple(symbols),

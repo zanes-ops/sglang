@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 
 from sglang.srt.live_update.contracts import WORKER_REGIONS, Ownership, ownership
@@ -24,6 +24,7 @@ _WEIGHT = re.compile(
     r"prepare_weights|pack_weight|params_mapping|shard_offset|_compute_inv_freq|expert_id|"
     r"unquantized_gemm_shapes|^_?load_.*(weight|expert|ckpt|shard)"
 )
+_TYPE_CHECKING = {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
 _REGISTRY = {"EntryClass", "ModelRegistry", "register_model"}
 INIT = "<initialization>"
 _PROCESS_TARGETS = {
@@ -59,10 +60,7 @@ def producer(path, name="", file_change=False):
 
 def _runtime(node):
     yield node
-    if isinstance(node, ast.If) and _ref(node.test, "") in {
-        "TYPE_CHECKING",
-        "typing.TYPE_CHECKING",
-    }:
+    if isinstance(node, ast.If) and _ref(node.test, "") in _TYPE_CHECKING:
         for child in node.orelse:
             yield from _runtime(child)
         return
@@ -111,21 +109,17 @@ def _forwarded_names(root):
                 for stmt in body:
                     match stmt:
                         case ast.If(
-                            test=ast.Compare(ops=[ast.In()], comparators=[ast.Name(id=k)]),
-                            body=[ast.ImportFrom() as imp, ast.Return(value=ast.Call() as call)],
-                        ) if k in groups:
-                            n = getattr(stmt.test.left, "id", None)
-                            bound = {name for name, _, _ in import_bindings(imp)}
-                            if (
-                                n
-                                and n not in bound
-                                and len(call.args) == 2
-                                and getattr(call.args[1], "id", None) == n
-                            ):
+                            test=ast.Compare(left=ast.Name(id=n), ops=[ast.In()], comparators=[ast.Name(id=k)]),
+                            body=[
+                                ast.ImportFrom() as imp,
+                                ast.Return(value=ast.Call(args=[_, ast.Name(id=v)]) as call),
+                            ],
+                        ) if k in groups and n == v:
+                            if all(n != bound for bound, _, _ in import_bindings(imp)):
                                 lookups[call] = groups[k]
     if lookups:
-        stores = [n.id for n in ast.walk(root) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
-        if any(stores.count(k) != 1 for k in groups):
+        stores = Counter(n.id for n in ast.walk(root) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        if any(stores[k] != 1 for k in groups):
             return {}
     return lookups
 
@@ -138,23 +132,19 @@ def _instance_field(n):
 
 
 def _miss_field(test):
-    # "if cached is not None: return cached" is an early hit. A guard
-    # around a rewrite of an existing value isn't a first-use initializer.
-    hit = isinstance(test, ast.If)
-    if hit:
-        if not isinstance(test.body[0], ast.Return):
-            return None
-        test = test.test
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1:
-        return None
-    a, b = test.left, test.comparators[0]
-    if not hit and isinstance(test.ops[0], ast.NotIn):
-        return _instance_field(b)
-    if isinstance(a, ast.Constant):
-        a, b = b, a
-    if isinstance(test.ops[0], ast.IsNot if hit else ast.Is) and isinstance(b, ast.Constant) and b.value is None:
-        return _instance_field(a)
-    return None
+    # An early return on a hit and an initializer guarded by a miss
+    # describe the same lazy field. A write on a hit does not.
+    match test:
+        case ast.Compare(ops=[ast.NotIn()], comparators=[cache]):
+            return _instance_field(cache)
+        case ast.If(test=ast.Compare(ops=[ast.IsNot()]) as check, body=[ast.Return(), *_]) | (
+            ast.Compare(ops=[ast.Is()]) as check
+        ):
+            a, b = check.left, check.comparators[0]
+            if isinstance(a, ast.Constant):
+                a, b = b, a
+            if isinstance(b, ast.Constant) and b.value is None:
+                return _instance_field(a)
 
 
 class _Facts:
@@ -190,7 +180,7 @@ class _Facts:
 
     def _branch(self, n, prefix):
         if isinstance(n, ast.If):
-            if _ref(n.test, "") not in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+            if _ref(n.test, "") not in _TYPE_CHECKING:
                 self.link([n.test], INIT, prefix)
                 self.visit(n.body, prefix)
             self.visit(n.orelse, prefix)
@@ -368,8 +358,7 @@ class _Facts:
             elif src == module and attr:
                 for name in seeds:
                     if name == attr or name.startswith(attr + "."):
-                        target = local + name[len(attr) :]
-                        yield target
+                        yield local + name[len(attr) :]
             elif (src + "." + attr if attr else src) == module:
                 base = module if not attr and local == module.split(".")[0] else local
                 for name in seeds:
@@ -413,12 +402,11 @@ class Dependencies:
         owner = tree._origin or tree
         index = tree.base_importers()
         prev = owner._last_patch
+        patch = cls(tree, changes, index)
         if prev and prev.index is index and prev.changes == changes:
-            reused = cls(tree, changes, index)
-            reused.results = prev.results
-            reused.parsed = prev.parsed
-            return reused
-        owner._last_patch = patch = cls(tree, changes, index)
+            patch.results, patch.parsed = prev.results, prev.parsed
+        else:
+            owner._last_patch = patch
         return patch
 
     def __init__(self, tree, changes, index):
@@ -458,11 +446,9 @@ class Dependencies:
 
     def affected(self, path, symbols=None):
         if path not in self.results:
-            if symbols is None:
-                result = self.native_consumers(path)
-            else:
-                seeds = set(symbols) | self.bindings(path)
-                result = self.consumers(path, seeds).items()
+            result = self.native_consumers(path) if symbols is None else self.consumers(
+                path, set(symbols) | self.bindings(path)
+            ).items()
             self.results[path] = tuple(
                 (p, n, symbols is not None and p == path) for p, names in result for n in sorted(names)
             )
@@ -582,26 +568,22 @@ class Dependencies:
                 continue
             for stmt in cls.body[:]:
                 match stmt:
-                    case ast.Assign(targets=[ast.Name(id=field)], value=ast.Call() as call):
+                    case ast.Assign(targets=[ast.Name(id=field)], value=ast.Call(args=[ast.Constant()]) as call):
                         if field in existing or field in added or not field.isupper():
                             continue
                         kind = _ref(call.func, "")
-                        if kind in {"EnvBoolWithAlias", "EnvIntWithAlias", "EnvStrWithAlias"}:
-                            match call.keywords:
-                                case [
-                                    ast.keyword(
-                                        arg="deprecated_name", value=ast.Constant(value=str() as alias)
-                                    )
-                                ]:
-                                    if not alias.isidentifier() or not alias.isupper():
-                                        continue
-                                case _:
+                        match call.keywords:
+                            case [] if kind in {"EnvBool", "EnvInt", "EnvFloat", "EnvStr"}:
+                                pass
+                            case [ast.keyword(arg="deprecated_name", value=ast.Constant(value=str() as alias))]:
+                                if kind not in {"EnvBoolWithAlias", "EnvIntWithAlias", "EnvStrWithAlias"}:
                                     continue
-                        elif kind not in {"EnvBool", "EnvInt", "EnvFloat", "EnvStr"} or call.keywords:
-                            continue
-                        if len(call.args) == 1 and isinstance(call.args[0], ast.Constant):
-                            added.add(field)
-                            cls.body.remove(stmt)
+                                if not alias.isidentifier() or not alias.isupper():
+                                    continue
+                            case _:
+                                continue
+                        added.add(field)
+                        cls.body.remove(stmt)
         return added if ast.dump(old) == ast.dump(new) else ()
 
     def worker_env(self, change):

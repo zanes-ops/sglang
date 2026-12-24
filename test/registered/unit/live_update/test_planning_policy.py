@@ -1794,3 +1794,10 @@ def test_real_sampler_new_scores_and_write_through_alias():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+def test_repeated_qualname_does_not_become_unique_again():
+    old = "def f(): return 1\ndef f(): return 2\ndef f(): return 3\n"
+    change = diff_source(old, old.replace("return 3", "return 4"))
+    assert change.structural and change.refused
+    assert not change.changed

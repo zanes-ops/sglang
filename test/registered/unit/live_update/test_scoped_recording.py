@@ -11,7 +11,7 @@ from functools import lru_cache
 from multiprocessing import Process
 from pathlib import Path
 from types import MethodType
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from sglang.srt.live_update import recorder
@@ -533,6 +533,22 @@ def test_capture_keeps_native_loop_checks(armed, capture_probe):
 
     asyncio.run(capture(), loop_factory=uvloop.new_event_loop)
     assert recorder.snapshot().coverage_gap
+
+
+@pytest.mark.parametrize(
+    "field, event, extra",
+    [("graph_start", "on_start", ()), ("graph_return", "submitted", (42,))],
+)
+def test_observer_detaches_after_first_lookup(tmp_path, field, event, extra):
+    state = recorder._RecorderState(None, tmp_path)
+    code = (lambda: None).__code__.replace(co_filename=str(tmp_path / PATH))
+    callback = MagicMock(return_value=True)
+    # Model a concurrent scope exit between the presence check and invocation.
+    lookup = PropertyMock(side_effect=(callback, None))
+    with patch.object(type(state), field, lookup, create=True):
+        getattr(state, event)(code, 0, *extra)
+    lookup.assert_called_once()
+    callback.assert_called_once_with(code, *extra)
 
 
 def test_capture_service_only_caches_selection(armed, tmp_path, capture_probe):

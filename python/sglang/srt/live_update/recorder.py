@@ -383,7 +383,7 @@ class _RecorderState:
         )
 
     def submitted(self, code, offset, result):
-        if self.graph_return is not None and self.graph_return(code, result):
+        if (returned := self.graph_return) is not None and returned(code, result):
             return
         with self.lock:
             if not self.active or not (scopes := self.scopes()):
@@ -493,8 +493,8 @@ class _RecorderState:
                     (self.registered if name.startswith("APIRouter") else self.code_as_data).add(ref)
         if not code.co_filename.startswith(self.root):
             return
-        if self.graph_start is not None:
-            self.graph_start(code)
+        if (start := self.graph_start) is not None:
+            start(code)
         stack = _SCOPES.get()
         seen = self.active.get(stack[-1]) if stack else None
         if seen is not None and seen.get(id(code)) is code:

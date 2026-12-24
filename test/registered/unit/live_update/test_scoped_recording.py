@@ -551,6 +551,20 @@ def test_observer_detaches_after_first_lookup(tmp_path, field, event, extra):
     callback.assert_called_once_with(code, *extra)
 
 
+def test_late_graph_return_is_not_pending_work(armed):
+    step = armed["step"]
+    values = []
+    with capture_scope():
+        with recorder.observe_returns(
+            lambda key, code: code is step.__code__, lambda key, value: values.append(value)
+        ) as active:
+            assert active and step(2) == 3
+        # Another thread was already returning from this code during teardown.
+        recorder._STATE.submitted(step.__code__, 0, -99)
+    assert values == [3]
+    assert not recorder._STATE.gap
+
+
 def test_capture_service_only_caches_selection(armed, tmp_path, capture_probe):
     source = """def make(x):
     return x + 1

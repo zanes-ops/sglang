@@ -385,6 +385,9 @@ class _RecorderState:
     def submitted(self, code, offset, result):
         if (returned := self.graph_return) is not None and returned(code, result):
             return
+        # A graph return can arrive after its observer detached. Only submission APIs return work.
+        if not any(code is submit for submit in _SUBMIT):
+            return
         with self.lock:
             if not self.active or not (scopes := self.scopes()):
                 return

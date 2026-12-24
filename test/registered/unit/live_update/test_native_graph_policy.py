@@ -224,6 +224,42 @@ def test_no_sites_does_not_override_a_policy_refusal(eager, monkeypatch):
     assert prepare() is None
 
 
+@pytest.mark.parametrize(
+    "header, export",
+    [
+        (ACT, "run_activation"),
+        ("kernels/jit/csrc/elementwise/rmsnorm.cuh", "rmsnorm"),
+    ],
+)
+def test_recorded_jit_rechecks_candidate_before_local_probe(
+    monkeypatch, header, export
+):
+    from sglang.srt.live_update import graph_op_policies as policies
+
+    def binding(deps):
+        manifest = SimpleNamespace(exports=(export,), deps=deps, spec_json="{}")
+        return SimpleNamespace(manifest=manifest, module=object())
+
+    old = binding(((header, "old"),))
+    new = binding(
+        ((header, "new"), ("kernels/jit/include/sgl_kernel/all_reduce.cuh", "v2"))
+    )
+    adapter = SimpleNamespace(graph_bindings=lambda build: (old, new))
+    builds = [SimpleNamespace(name="cuda_jit:test")]
+    site = SimpleNamespace(op=f"cuda_jit/test/{export}", nodes=(1,))
+    entry = SimpleNamespace(sites=[site], record_errors={})
+    monkeypatch.setattr(driver, "is_kernel_node", lambda n: True)
+    monkeypatch.setattr(driver, "kernel_node_at", lambda n: SimpleNamespace(func=71))
+    monkeypatch.setattr(driver, "func_module", lambda f: 7)
+
+    def unexpected(**kwargs):
+        pytest.fail("entered a local probe with an uncertified candidate")
+
+    monkeypatch.setattr(policies, "build_cuda_jit_graph_swaps", unexpected)
+    with pytest.raises(GraphUpdateRefused, match="uncertified JIT candidate"):
+        graph_bridge._native(adapter, builds, [entry])
+
+
 def test_unverified_specialization_blocks_keep(eager):
     prepare, _, _, _ = eager
     new = cuda._RUNTIME.resident["sid", "new"]

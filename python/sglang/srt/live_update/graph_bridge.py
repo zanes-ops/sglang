@@ -144,6 +144,11 @@ def _native(adapter, builds, entries):
                 communication=KernelCommunication.LOCAL, **bindings,
             )
         else:
+            # The candidate can add collective dependencies without changing its exports.
+            if sites and (
+                policies.classify_cuda_jit_communication(candidate.manifest) is not KernelCommunication.LOCAL
+            ):
+                raise GraphUpdateRefused("uncertified JIT candidate")
             mapped, impls = policies.build_cuda_jit_graph_swaps(
                 sid=sid, manifest=mf, active_entries=entries,
                 communication=policies.classify_cuda_jit_communication(mf), **bindings,

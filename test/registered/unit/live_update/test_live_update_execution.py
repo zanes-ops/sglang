@@ -1554,7 +1554,11 @@ def test_native_reuse_requires_verified_sites(monkeypatch):
     monkeypatch.setattr(graph_op_policies, "build_cuda_jit_graph_swaps", lambda **kw: ([swap], {}))
     with pytest.raises(GraphUpdateRefused):
         graph_bridge._native(adapter, builds, [entry])
-    entry.sites = [SimpleNamespace(op="cuda_jit/test/run", nodes=(1,))]
+    binding.manifest = SimpleNamespace(
+        exports=("run_activation",),
+        deps=(("kernels/jit/csrc/elementwise/activation.cuh", "old"),),
+    )
+    entry.sites = [SimpleNamespace(op="cuda_jit/test/run_activation", nodes=(1,))]
     swaps, _, _ = graph_bridge._native(adapter, builds, [entry])
     assert swaps[0].source_modules == (7,)
     swap = msgspec.structs.replace(swap, canary_verified=False)

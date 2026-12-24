@@ -20,7 +20,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
 )
-from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
+from sglang.srt.live_update.cuda_graph import driver, kernel_swap, rank, rpc  # noqa: E402
 from sglang.srt.live_update.cuda_graph.capture import (  # noqa: E402
     CapturedNode,
     _warmup_key,
@@ -56,6 +56,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphUpdateRefused,
     KernelCommunication,
     KernelRef,
+    KernelSwap,
     Launch,
     OpSwap,
     RegionSwap,
@@ -76,6 +77,41 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_activation_layout_precedes_repoint_and_pdl_refusal_is_explicit(self):
+        old = KernelRef(name="old", func=1)
+        new = KernelRef(name="new", func=2)
+        swap = KernelSwap(
+            old=old, new=new, communication=KernelCommunication.LOCAL, pdl_safe=True
+        )
+        launch = Launch(grid=(1, 1, 1), block=(128, 1, 1))
+        sites = {(4, 128, launch)}
+        args = swap, sites, (), lambda r, c: (None, old, new)
+        with (
+            patch.object(
+                kernel_swap, "probe", side_effect=lambda f, **kw: [(f, launch)]
+            ),
+            patch.object(kernel_swap, "canary", return_value=()) as canary,
+            patch.object(
+                kernel_swap,
+                "activation_pdl_canary",
+                side_effect=GraphUpdateRefused("PDL"),
+            ),
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "argument layout"):
+                kernel_swap.verify_activation_shapes(
+                    *args, check_layout=lambda x: False
+                )
+            canary.assert_not_called()
+            with self.assertRaisesRegex(GraphUpdateRefused, "PDL"):
+                kernel_swap.verify_activation_shapes(*args)
+            fallback = kernel_swap.verify_activation_shapes(
+                *args, serialize_on_refusal=True
+            )
+            self.assertFalse(fallback.pdl_safe)
+            self.assertIsNone(fallback.verified_pdl)
+            self.assertTrue(fallback.canary_verified)
+            self.assertEqual(set(fallback.verified_activations), sites)
+
     def test_cuda_graph_demo_batching_and_failed_flush(self):
         playground = Path(__file__).resolve().parents[4] / "scripts/playground"
         for script in (
@@ -147,9 +183,11 @@ class TestGraphCoordination(CustomTestCase):
             patch.object(rpc, "activation_site", return_value=(3, 128, launch(2))),
             patch.object(rpc, "_activation_calls", return_value=(None, Mock(), Mock())),
             patch.object(
-                rpc, "probe", side_effect=[[(old, launch(2))], [(new, launch(3))]]
+                kernel_swap,
+                "probe",
+                side_effect=[[(old, launch(2))], [(new, launch(3))]],
             ),
-            patch.object(rpc, "canary") as canary,
+            patch.object(kernel_swap, "canary") as canary,
         ):
             params = dict(PARAMS, shapes=[[4, 128], [16, 128]], infer_launch=True)
             for enabled, reason in (
@@ -1019,7 +1057,7 @@ class TestGraphSafety(CustomTestCase):
 
         # A later missing witness invalidates the earlier successful one.
         with patch.object(
-            rpc, "activation_pdl_canary", side_effect=[swap.verified_pdl, None]
+            kernel_swap, "activation_pdl_canary", side_effect=[swap.verified_pdl, None]
         ):
             fallback = rpc._verify_activations(self.step, self.swap, PARAMS)
         self.assertFalse(fallback.pdl_safe)

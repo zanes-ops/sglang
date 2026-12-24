@@ -31,21 +31,17 @@ from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     RegionDispatch,
     TensorMeta,
-)
-from sglang.srt.live_update.cuda_graph.recording import (
-    _argument_signature as _argument_signature,
-)
-from sglang.srt.live_update.cuda_graph.recording import (
     _freeze_value,
-)
-from sglang.srt.live_update.cuda_graph.recording import _map_argument as _map_argument
-from sglang.srt.live_update.cuda_graph.recording import (
     _Unfreezable,
     materialize_value,
     region_dispatch,
     scratch_value,
     stage_signature,
 )
+from sglang.srt.live_update.cuda_graph.recording import (
+    _argument_signature as _argument_signature,
+)
+from sglang.srt.live_update.cuda_graph.recording import _map_argument as _map_argument
 from sglang.srt.live_update.cuda_graph.region_record import (
     _SEGMENTS,
     _capture_region,
@@ -180,6 +176,25 @@ def stage_inventory(entries: Iterable[GraphEntry], name: str) -> dict[int, str]:
     return signatures
 
 
+def _capture_issues(registry) -> list[str]:
+    reasons = []
+    if not registry.armed:
+        reasons.append("the graph registry was not armed before capture")
+    reasons.extend(registry._capture_errors)
+    if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        reasons.append(
+            "CUDA graph dedup pushes its own templates into the executables"
+        )
+    try:
+        from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+
+        if get_foundry_adapter().enabled:
+            reasons.append("graphs restored from an archive have no template copy")
+    except ImportError:
+        pass
+    return reasons
+
+
 class GraphRegistry:
     def __init__(self) -> None:
         self._entries: list[GraphEntry] = []
@@ -306,14 +321,13 @@ class GraphRegistry:
 
         self._observe_link(region_name(key), method, count, fn, arg, return_op(key))
 
+    def _observed_graph(self):
+        if self.observing_operators() and torch.cuda.is_current_stream_capturing():
+            return driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        return None
+
     def _observe_link(self, name, method, count, fn, arg, slot=None):
-        if (
-            self._suspended
-            or _GLOBAL_SUSPENDED
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        graph = self._observed_graph()
         if graph is None:
             return
         gid = int(graph)
@@ -323,21 +337,17 @@ class GraphRegistry:
             or not self._supported_activation(arg)
             or fn is not method
         ):
-            self._pending_errors.setdefault(gid, {})[name] = (
-                "unsupported unary boundary"
-            )
+            self.reject_operator(gid, name, "unsupported unary boundary")
             return
         if not count:
             start = self._unary_starts.pop(index, None)
             if start is None:
-                self._pending_errors.setdefault(gid, {})[name] = (
-                    "missing unary producer"
-                )
+                self.reject_operator(gid, name, "missing unary producer")
             else:
                 self._finish_region(graph, start, arg)
             return
         if index in self._unary_starts:
-            self._pending_errors.setdefault(gid, {})[name] = "ambiguous unary producer"
+            self.reject_operator(gid, name, "ambiguous unary producer")
             return
         self._unary_starts[index] = (
             name,
@@ -348,13 +358,7 @@ class GraphRegistry:
 
     def _observe_gate(self, key, phase, count, arg):
         """Freeze x at the producer, then gate and y at the next two calls."""
-        if (
-            self._suspended
-            or _GLOBAL_SUSPENDED
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        graph = self._observed_graph()
         if graph is None:
             return
         from sglang.srt.live_update.cuda_graph.forward_region import gate_name
@@ -362,7 +366,7 @@ class GraphRegistry:
         gid, name = int(graph), gate_name(key)
         slot = gid, name
         if self._record_depth or not self._supported_activation(arg):
-            self._pending_errors.setdefault(gid, {})[name] = "unsupported gate boundary"
+            self.reject_operator(gid, name, "unsupported gate boundary")
             return
         if phase == 0:
             self._gate_inputs[slot] = _freeze_value(arg)
@@ -392,7 +396,7 @@ class GraphRegistry:
             site = _frozen_region_site(name, added, sources, (output,))
             self._pending_sites.setdefault(int(graph), []).append(site)
         except (ValueError, _Unfreezable) as exc:
-            self._pending_errors.setdefault(int(graph), {})[name] = str(exc)
+            self.reject_operator(graph, name, str(exc))
 
     @staticmethod
     def _supported_activation(value):
@@ -411,24 +415,16 @@ class GraphRegistry:
 
     def _record_boundary(self, op, value):
         """Place an empty edit slot *after* the producer, never claim its nodes."""
-        if (
-            self._suspended
-            or _GLOBAL_SUSPENDED
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        from sglang.srt.live_update.cuda_graph.forward import _empty
-
-        graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        graph = self._observed_graph()
         if graph is None:
             return
         gid = int(graph)
+        from sglang.srt.live_update.cuda_graph.forward import _empty
+
         self._pending_returns.setdefault(gid, collections.Counter())[op] += 1
         start = self._unary_starts.pop((gid, op), None)
         if self._record_depth or not self._supported_activation(value):
-            self._pending_errors.setdefault(gid, {})[op] = (
-                "nested or unsupported return"
-            )
+            self.reject_operator(gid, op, "nested or unsupported return")
             return
         if start is not None:
             self._finish_region(graph, start, value)
@@ -436,7 +432,7 @@ class GraphRegistry:
         # graph twice per layer, which makes capture quadratic in model depth.
         node = _empty(value)
         if node is None:
-            self._pending_errors.setdefault(gid, {})[op] = "unsupported return edge"
+            self.reject_operator(gid, op, "unsupported return edge")
             return
         self._pending_sites.setdefault(gid, []).append(
             OpSite(op, (node,), (_freeze_value(value),), {})
@@ -473,9 +469,7 @@ class GraphRegistry:
         if not self._tags:
             graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
             if graph is not None:
-                self._pending_errors.setdefault(int(graph), {})[op_id] = (
-                    "outside capture scope"
-                )
+                self.reject_operator(graph, op_id, "outside capture scope")
             return
         self.record_op(op_id, insert, *args)
 
@@ -606,20 +600,18 @@ class GraphRegistry:
                 site.dispatch = region_dispatch(fn)
                 self._pending_sites.setdefault(int(cap_graph), []).append(site)
             except (ValueError, _Unfreezable) as exc:
-                self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
-                    str(exc) or "unsupported tensor"
-                )
+                self.reject_operator(cap_graph, op_id, str(exc) or "unsupported tensor")
             return out
         if not added:
-            self._pending_errors.setdefault(int(cap_graph), {})[op_id] = "empty call"
+            self.reject_operator(cap_graph, op_id, "empty call")
             return out
         try:
             ordered = tuple(topology.ordered_subgraph_nodes(cap_graph, added))
             f_args = tuple(_freeze_value(a) for a in args)
             f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
         except (ValueError, _Unfreezable) as exc:
-            self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
-                str(exc) or "unsupported call arguments"
+            self.reject_operator(
+                cap_graph, op_id, str(exc) or "unsupported call arguments"
             )
             return out
         self._pending_sites.setdefault(int(cap_graph), []).append(
@@ -825,21 +817,7 @@ class GraphRegistry:
         return alive
 
     def unpatchable(self) -> tuple[str, ...]:
-        reasons = []
-        if not self.armed:
-            reasons.append("the graph registry was not armed before capture")
-        reasons.extend(self._capture_errors)
-        if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
-            reasons.append(
-                "CUDA graph dedup pushes its own templates into the executables"
-            )
-        try:
-            from sglang.srt.utils.foundry_adapter import get_foundry_adapter
-
-            if get_foundry_adapter().enabled:
-                reasons.append("graphs restored from an archive have no template copy")
-        except ImportError:
-            pass
+        reasons = _capture_issues(self)
         reasons += [f"{e.tag} graph: {e.stale}" for e in self.entries() if e.stale]
         return tuple(reasons)
 
@@ -1028,22 +1006,7 @@ class GraphRegistryView:
         return result
 
     def unpatchable(self) -> tuple[str, ...]:
-        reasons = []
-        if not self._registry.armed:
-            reasons.append("the graph registry was not armed before capture")
-        if self._registry._capture_errors:
-            reasons.extend(self._registry._capture_errors)
-        if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
-            reasons.append(
-                "CUDA graph dedup pushes its own templates into the executables"
-            )
-        try:
-            from sglang.srt.utils.foundry_adapter import get_foundry_adapter
-
-            if get_foundry_adapter().enabled:
-                reasons.append("graphs restored from an archive have no template copy")
-        except ImportError:
-            pass
+        reasons = _capture_issues(self._registry)
         allowed = self._allowed_graph_ids()
         live = self.entries()
         live_ids = {id(g) for e in live if (g := e.graph()) is not None}
@@ -1055,24 +1018,8 @@ class GraphRegistryView:
         reasons += [f"{e.tag} graph: {e.stale}" for e in live if e.stale]
         return tuple(reasons)
 
-    def inventory(
-        self,
-        names: Iterable[str] = (),
-        ops: Iterable[str] = (),
-        regions: Iterable[str] = (),
-        stages: Iterable[str] = (),
-        checked_kernels: Iterable[str] = (),
-        template_regions: Iterable[str] = (),
-    ) -> GraphInventory:
-        return GraphRegistry.inventory(
-            self,  # type: ignore[arg-type]
-            names=names,
-            ops=ops,
-            regions=regions,
-            stages=stages,
-            checked_kernels=checked_kernels,
-            template_regions=template_regions,
-        )
+    # Inventory uses only entries() and unpatchable(), both scoped by this view.
+    inventory = GraphRegistry.inventory
 
     def install(self, entry: GraphEntry, graph_exec: int) -> int:
         return self._registry.install(entry, graph_exec)

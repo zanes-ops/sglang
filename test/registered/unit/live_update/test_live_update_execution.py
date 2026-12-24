@@ -1930,3 +1930,44 @@ def test_http_auto_deadline_and_explicit_restart_bound(engine, monkeypatch):
     assert mgr.prepare({MODEL: OLD}, tree.digest()).error_code == "unhealthy"
     monkeypatch.setattr(group, "warm_restart", lambda **kw: budgets.append(kw["deadline_s"]))
     assert mgr.restart().success and mgr.status().ready and budgets[-1] > 1000
+
+
+def test_jit_manifest_publish_failure_keeps_existing_file(tmp_path, monkeypatch):
+    target = tmp_path / "specialization.json"
+    target.write_bytes(b"original")
+
+    def failed_replace(src, dst):
+        assert dst == target
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(cuda.os, "replace", failed_replace)
+    with pytest.raises(OSError, match="publication failed"):
+        cuda._write_manifest(target, {"version": 2})
+    assert target.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_python_swap_rechecks_the_live_binding_without_recompiling(monkeypatch):
+    old = "def run(): return 1"
+    new = "def run(): return 2"
+    module = _module("example", old, "example.py")
+    compiled = []
+    codes, live = swap._codes, swap._live
+
+    def record(m, source):
+        compiled.append(source)
+        return codes(m, source)
+
+    monkeypatch.setattr(swap, "_codes", record)
+    report = swap.apply(module, old, new)
+    assert module.run() == 2 and compiled == [old, new]
+    swap.rollback(report)
+    assert module.run() == 1
+
+    # Lookup can drift between validating the baseline and publishing the replacement.
+    other = _module("other", "def run(): return 3", "other.py")
+    lookups = iter((module, other))
+    monkeypatch.setattr(swap, "_live", lambda m, name: live(next(lookups), name))
+    with pytest.raises(swap.Refused, match="Verification failed"):
+        swap.apply(module, old, new)
+    assert module.run() == 1

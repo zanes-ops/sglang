@@ -82,8 +82,24 @@ def _bytes(value):
     return value.encode("utf-8", "surrogateescape") if isinstance(value, str) else value
 
 
+def _content_digest(data):
+    return hashlib.sha256(data).digest() if data is not None else None
+
+
 def _encode(files):
     return {p: _bytes(v) for p, v in files.items()}
+
+
+def _atomic_write(target: Path, data: bytes):
+    """Publish an entire file in its own directory. A failed publish must leave no candidate behind."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".live_update_", delete=False) as f:
+        try:
+            f.write(data)
+            f.close()
+            os.replace(f.name, target)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
 
 
 def _digest(domain, hashes):
@@ -322,7 +338,6 @@ class SourceTree:
 
     def manifest(self) -> tuple[str, dict[str, bytes]]:
         """Cache bytes by inode, size and both timestamps. Never trust mtime alone."""
-        hashes = {}
         if self._base is not None:
             self.verify_staged()
             # The overlay is immutable. Check the base on every read, even on hits.
@@ -416,10 +431,8 @@ class SourceTree:
         if self._base is not None and path in self._patch:
             return self._patch[path]
         data = fp.read_bytes() if fp.exists() else None
-        if self._base is not None:
-            sig = hashlib.sha256(data).digest() if data is not None else None
-            if sig != self._expected.get(path):
-                raise StaleTreeError(path)
+        if self._base is not None and _content_digest(data) != self._expected.get(path):
+            raise StaleTreeError(path)
         return data
 
     def read_all_bytes(self) -> dict[str, bytes]:
@@ -448,11 +461,7 @@ class SourceTree:
         files = dict(files)
         view._expected = self._preflight(files, base_digest)
         view._patch = MappingProxyType(
-            {
-                p: data
-                for p, data in files.items()
-                if view._expected.get(p) != (hashlib.sha256(data).digest() if data is not None else None)
-            }
+            {p: data for p, data in files.items() if view._expected.get(p) != _content_digest(data)}
         )
         view._base = self
         view._origin = self
@@ -533,14 +542,7 @@ class SourceTree:
                 except OSError:
                     break
         else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".live_update_", delete=False) as f:
-                try:
-                    f.write(data)
-                    f.close()
-                    os.replace(f.name, target)
-                finally:
-                    Path(f.name).unlink(missing_ok=True)
+            _atomic_write(target, data)
         self._invalidate_pyc_for(target)
 
     def write(self, files: Mapping[str, str | None], base_digest: str | None = None) -> dict[str, str | None]:

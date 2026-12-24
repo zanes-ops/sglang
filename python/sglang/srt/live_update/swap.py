@@ -122,15 +122,10 @@ def apply(module: ModuleType, old_src: str, new_src: str, *, verified_path=None)
     for name in diff.changed:
         fn = _live(module, name)
         _validate(fn, before.get(name), after.get(name))
-        undo.append(
-            FunctionUndo(
-                func=fn,
-                code=fn.__code__,
-                defaults=fn.__defaults__,
-                kwdefaults=fn.__kwdefaults__,
-                installed=after[name],
-            )
-        )
+        undo.append(FunctionUndo(
+            func=fn, code=fn.__code__, defaults=fn.__defaults__,
+            kwdefaults=fn.__kwdefaults__, installed=after[name],
+        ))
     report = SwapReport(
         functions=diff.changed,
         undo=tuple(undo),
@@ -140,7 +135,7 @@ def apply(module: ModuleType, old_src: str, new_src: str, *, verified_path=None)
         vars(module).update(additions)
         for change in undo:
             change.func.__code__ = change.installed
-        verify(module, new_src, (*diff.changed, *(a.qualname for a in diff.added)))
+        _verify_codes(module, after, (*diff.changed, *(a.qualname for a in diff.added)))
         for item in diff.imports:
             if not item.local and vars(module)[item.bound_name] is not loaded_binding(item):
                 raise Refused(f"Binding drift: {item.bound_name}")
@@ -158,6 +153,11 @@ def verify(module: ModuleType, expected_src: str, targets=None) -> None:
             for q, fn in differ._functions(ast.parse(expected_src))
             if set(differ._decorators(fn)) <= differ._TRANSPARENT
         )
+    _verify_codes(module, codes, targets)
+
+
+def _verify_codes(module, codes, targets):
+    # Re-resolve the installed callables, using the same compiled candidate for every target.
     for name in targets:
         code = codes.get(name)
         if code is None or _code_fingerprint(_live(module, name).__code__) != _code_fingerprint(code):

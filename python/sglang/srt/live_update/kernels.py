@@ -127,6 +127,7 @@ def _invalidate_triton():
 def _targets(module, source, symbols):
     codes = swap._codes(module, source)
     defs = dict(differ._functions(ast.parse(source)))
+    lines = source.splitlines(keepends=True)
     for name in symbols:
         obj = module
         for part in name.split("."):
@@ -141,8 +142,8 @@ def _targets(module, source, symbols):
         if fn.__code__.co_freevars != codes[name].co_freevars:
             raise RuntimeError(f"Triton closure mismatch: {name}")
         node = defs[name]
-        lines = source.splitlines(keepends=True)[node.lineno - 1 : node.end_lineno]
-        yield chain[-1], fn, codes[name], textwrap.dedent("".join(lines))
+        body = "".join(lines[node.lineno - 1 : node.end_lineno])
+        yield chain[-1], fn, codes[name], textwrap.dedent(body)
 
 
 class TritonKernelAdapter(KernelAdapter):

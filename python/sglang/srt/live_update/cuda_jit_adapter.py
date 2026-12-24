@@ -19,6 +19,7 @@ from sglang.srt.live_update.kernels import (
     KernelBuild,
     validate_kernel_builds,
 )
+from sglang.srt.live_update.source_tree import _atomic_write
 
 CUDA_JIT_FAMILY = "cuda_jit"
 CUDA_JIT_TOKEN_PREFIX = "cuda_jit:v1:"
@@ -100,10 +101,7 @@ def _sha256_file(path):
 
 
 def _write_manifest(target, manifest):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
-        f.write(msgspec.json.encode(manifest))
-    os.replace(f.name, target)
+    _atomic_write(target, msgspec.json.encode(manifest))
     return target
 
 
@@ -123,8 +121,9 @@ def parse_manifest_tokens(tokens):
     found = {}
     for token in tokens:
         if token.startswith(CUDA_JIT_TOKEN_PREFIX):
-            sid, sep, path = token[len(CUDA_JIT_TOKEN_PREFIX) :].partition(":")
-            if not sid or not sep or not path or found.setdefault(sid, Path(path)) != Path(path):
+            sid, _, raw = token[len(CUDA_JIT_TOKEN_PREFIX) :].partition(":")
+            path = Path(raw)
+            if not sid or not raw or found.setdefault(sid, path) != path:
                 raise RuntimeError(f"Conflicting CUDA JIT manifests: {token}")
     return CUDA_JIT_INVENTORY_TOKEN in tokens, found
 
@@ -262,18 +261,19 @@ class CudaJitKernelAdapter(KernelAdapter):
 
     def prepare(self, staged_tree, changed_paths, active_kernels=(), *, deadline_s=None):
         complete, tokens = parse_manifest_tokens(active_kernels)
+        changed_paths = set(changed_paths)
         jobs, touched = [], set()
         for sid, path in tokens.items():
             mf = load_manifest(path)
             if mf.spec_id != sid or not mf.deps:
                 raise RuntimeError(f"Incomplete CUDA JIT provenance: {sid}")
-            hits = set(changed_paths).intersection(dict(mf.deps))
+            hits = changed_paths.intersection(dict(mf.deps))
             if hits:
                 if mf.refusal:
                     raise RuntimeError(f"Invalid CUDA JIT inventory: {sid}")
                 jobs.append(mf)
                 touched.update(hits)
-        if not complete or not jobs or touched != set(changed_paths):
+        if not complete or not jobs or touched != changed_paths:
             raise RuntimeError("Missing active CUDA JIT dependencies")
         live = Path(self.live or (Path(staged_tree.root) / "kernels/jit")).resolve()
         artifacts = self.root or Path(staged_tree.root).parent / "cuda_jit_artifacts"
@@ -295,20 +295,16 @@ class CudaJitKernelAdapter(KernelAdapter):
         return builds
 
     def _compile_batch(self, live, staged, artifacts, jobs, deadline_s):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_LIVE_UPDATE_")}
-        # Use the same optional module anchor for the baseline and staged libraries.
-        flag = "SGLANG_LIVE_UPDATE_CUDA_GRAPH"
-        if flag in os.environ:
-            env[flag] = os.environ[flag]
+        # Only the graph flag belongs in both the baseline and candidate build environments.
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("SGLANG_LIVE_UPDATE_") or k == "SGLANG_LIVE_UPDATE_CUDA_GRAPH"
+        }
         env.update(CUDA_VISIBLE_DEVICES="", MAX_JOBS="4")
         command = [sys.executable, "-P", "-m", __name__, live, staged, artifacts]
+        pipe = subprocess.PIPE
         child = subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
+            command, env=env, stdin=pipe, stdout=pipe, stderr=pipe, start_new_session=True
         )
         try:
             out, err = child.communicate(

@@ -98,14 +98,37 @@ class GraphEdit:
         self.step.undo(expected=self.receipt)
 
 
-def _native(adapter, builds, entries):
-    """Connect the existing local JIT policies to the current graph inventory."""
-    from sglang.srt.live_update.cuda_graph import driver, route_warp
+def _jit_modules(sites, previous, candidate):
+    """Anchor an unrecorded build independently of the Python call sites."""
+    from sglang.srt.live_update.cuda_graph import driver
     from sglang.srt.live_update.cuda_jit_adapter import _GraphLibraries
-    from sglang.srt.live_update.graph_op_policies import (
-        build_cuda_jit_graph_swaps,
-        classify_cuda_jit_communication,
-    )
+    from sglang.srt.live_update.graph_op_policies import classify_cuda_jit_communication
+
+    if sites:
+        modules = {
+            driver.func_module(driver.kernel_node_at(node).func)
+            for site in sites
+            for node in site.nodes
+            if driver.is_kernel_node(node)
+        }
+        if len(modules) != 1 or not all(modules):
+            raise GraphUpdateRefused("missing or ambiguous JIT module")
+        return modules
+    if any(
+        classify_cuda_jit_communication(b.manifest) is not KernelCommunication.LOCAL
+        for b in (previous, candidate)
+    ):
+        raise GraphUpdateRefused("uncertified JIT module")
+    refs = _GraphLibraries().graph_kernels([previous.build])
+    if len(refs) != 1 or not (module := driver.func_module(refs[0].func)):
+        raise GraphUpdateRefused("missing JIT module anchor")
+    return {module}
+
+
+def _native(adapter, builds, entries):
+    """Check all recorded sites, including regions, before selecting a swap policy."""
+    from sglang.srt.live_update import graph_op_policies as policies
+    from sglang.srt.live_update.cuda_graph import driver, route_warp
 
     driver.forget_functions()
     swaps, launchers, unused = [], {}, set()
@@ -116,47 +139,18 @@ def _native(adapter, builds, entries):
             raise GraphUpdateRefused("incomplete JIT recording")
         sites = [s for entry in entries for s in entry.sites if s.op.startswith(prefix)]
         previous, candidate = adapter.graph_bindings(build)
+        modules = _jit_modules(sites, previous, candidate)
         mf = previous.manifest
-        if not sites:
-            # Identify the old CUmodule independently of Python call sites.
-            # Its policy and the updater must both confirm it is absent.
-            if any(
-                classify_cuda_jit_communication(m) is not KernelCommunication.LOCAL
-                for m in (mf, candidate.manifest)
-            ):
-                raise GraphUpdateRefused("uncertified JIT module")
-            refs = _GraphLibraries().graph_kernels([previous.build])
-            if len(refs) != 1 or not (module := driver.func_module(refs[0].func)):
-                raise GraphUpdateRefused("missing JIT module anchor")
-            modules = {module}
-        else:
-            modules = {
-                driver.func_module(driver.kernel_node_at(node).func)
-                for site in sites
-                for node in site.nodes
-                if driver.is_kernel_node(node)
-            }
-            if len(modules) != 1 or not all(modules):
-                raise GraphUpdateRefused("missing or ambiguous JIT module")
+        bindings = dict(old_module=previous.module, new_module=candidate.module, old_modules=modules)
         if route_warp.is_local_route_warp(mf):
             mapped = route_warp.build_route_warp_swaps(
-                previous=mf,
-                candidate=candidate.manifest,
-                old_module=previous.module,
-                new_module=candidate.module,
-                old_modules=modules,
-                entries=entries,
-                communication=KernelCommunication.LOCAL,
+                previous=mf, candidate=candidate.manifest, entries=entries,
+                communication=KernelCommunication.LOCAL, **bindings,
             )
         else:
-            mapped, impls = build_cuda_jit_graph_swaps(
-                sid=sid,
-                manifest=mf,
-                old_module=previous.module,
-                new_module=candidate.module,
-                old_modules=modules,
-                active_entries=entries,
-                communication=classify_cuda_jit_communication(mf),
+            mapped, impls = policies.build_cuda_jit_graph_swaps(
+                sid=sid, manifest=mf, active_entries=entries,
+                communication=policies.classify_cuda_jit_communication(mf), **bindings,
             )
             launchers.update(impls)
         if not sites:
@@ -197,8 +191,7 @@ def _map(adapter, plan, old, new, builds, entries):
             or len(builds) != 1
             or builds[0].family != "triton.jit"
             or builds[0].name != path
-            or plan.functions
-            or plan.kernel_paths != (path,)
+            or plan.functions or plan.kernel_paths != (path,)
         ):
             raise GraphUpdateRefused("no verified adapter for this kernel change")
         before, after = old[path].encode(), new[path].encode()
@@ -241,11 +234,10 @@ def prepare(adapter, plan, old, new, builds):
     try:
         swaps, launchers, owners, unused = _map(adapter, plan, old, new, builds, view.entries())
         decision = step.decide(plan=plan, swaps=swaps, verified_unused_modules=unused)
+        keep = decision.action is GraphAction.KEEP and unused and decision.source_modules == unused
+        if not keep and decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+            raise GraphUpdateRefused(decision.reasons)
     except GraphUpdateRefused as exc:
         logger.info("Recapturing CUDA graphs: %s", exc)
-        return None
-    keep = decision.action is GraphAction.KEEP and unused and decision.source_modules == unused
-    if not keep and decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
-        logger.info("Recapturing CUDA graphs: %s", decision.reasons)
         return None
     return GraphEdit(step, decision, launchers, owners, ids)

@@ -352,3 +352,74 @@ def test_rejected_outer_launch_cannot_expose_a_nested_site():
     assert not reg._standalone(8)
     reg._unary_starts["active"] = True
     assert not reg._standalone(9)
+
+
+def test_rmsnorm_checks_every_site_before_sharing_layout_samples(monkeypatch):
+    import torch
+    from sglang.srt.live_update import graph_op_policies as policies
+    from sglang.srt.live_update.cuda_graph import op_swap
+    from sglang.srt.live_update.cuda_graph.recording import OpSite, TensorMeta
+    from sglang.srt.live_update.cuda_graph.spec import KernelCommunication
+
+    def tensor(ptr):
+        return TensorMeta(ptr, (2, 2), (2, 1), torch.float32, 0)
+
+    def call(node, ptr):
+        args = (tensor(ptr), tensor(ptr + 16), tensor(ptr + 32), None, None, 1e-6)
+        return OpSite("cuda_jit/s/rmsnorm", (node,), args, {})
+
+    sites = [call(1, 128), call(2, 256)]
+    nodes = [SimpleNamespace(node=i) for i in (1, 2)]
+    monkeypatch.setattr(policies, "_inventory", lambda *a: (nodes, sites))
+    monkeypatch.setattr(policies, "_make_nonzero_scratch_leaf", lambda leaf: leaf)
+    module = SimpleNamespace(rmsnorm=lambda *a: None)
+    tested = []
+
+    def verify(swap, old, new, samples, **kw):
+        (args, kwargs, output), = samples
+        assert output(args, kwargs, None) is args[2]
+        tested.append(swap.op)
+        return msgspec.structs.replace(swap, canary_verified=True)
+
+    def build():
+        return policies.build_rmsnorm_swaps(
+            sid="s", old_module=module, new_module=module, old_modules={1},
+            active_entries=(), communication=KernelCommunication.LOCAL,
+        )
+
+    monkeypatch.setattr(op_swap, "verify_op_swap", verify)
+    assert build()[1] == {sites[0].op: module.rmsnorm}
+    good = sites[1].args
+    for args in ((good[0], tensor(260), *good[2:]), (*good[:3], tensor(320), *good[4:])):
+        sites[1].args = args
+        assert build() == (None, {})
+    sites.pop()
+    assert build() == (None, {})
+    assert tested == ["cuda_jit/s/rmsnorm"]
+
+
+def test_triton_helper_keeps_integer_and_failed_probes_out(monkeypatch):
+    import torch
+    from sglang.srt.live_update import graph_op_policies as policies
+    from sglang.srt.live_update.cuda_graph import op_swap
+    from sglang.srt.live_update.cuda_graph.recording import OpSite
+
+    site = OpSite("stage", (1,), (torch.ones(1, dtype=torch.int32),), {})
+    entry = SimpleNamespace(sites=[site])
+    tested = []
+
+    def verify(swap, old, new, samples):
+        tested.append(swap.op)
+        return msgspec.structs.replace(swap, canary_verified=True, mismatches=("bad",))
+
+    def build():
+        return policies.build_triton_stage_swap(
+            op_id=site.op, old_fn=abs, new_fn=abs, active_entries=[entry],
+            covered_kernel_paths=("test",),
+        )
+
+    monkeypatch.setattr(op_swap, "verify_stage_swap", verify)
+    assert build() == (None, {})
+    site.args = (0.5,)
+    assert build() == (None, {})
+    assert tested == ["stage"]

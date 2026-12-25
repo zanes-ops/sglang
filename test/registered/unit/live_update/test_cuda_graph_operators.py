@@ -195,6 +195,7 @@ class TestCaptureBoundaries(CustomTestCase):
         self.assertIs(returns[0], result)
         (call,) = registry.recording(7).calls
         self.assertEqual((call.last, call.count), (2, 2))
+        self.assertTrue(registry._standalone(7))
 
     @unittest.skipUnless(hasattr(sys, "monitoring"), "requires Python 3.12")
     def test_service_preserves_stage_recorder_and_sees_repeated_calls(self):
@@ -260,6 +261,49 @@ class TestCaptureBoundaries(CustomTestCase):
                     self.assertEqual(driver.func_name(7), "new")
                     self.assertEqual(driver.param_layout(7), ((0, 4), (4, 4)))
 
+    def test_completed_calls_do_not_hide_new_or_nested_operators(self):
+        reg = GraphRegistry()
+        op = Operator("pair", stage, 1)
+        code = stage.__code__
+
+        def begin():
+            frame = SimpleNamespace(f_globals=globals(), f_locals={"x": 1, "out": 2})
+            hooks.begin(code, frame)
+            return frame
+
+        def inside_use():
+            hooks.finish(begin(), None)
+
+        with (
+            patch.object(operators.native, "load_boundary", return_value=None),
+            patch.object(operators, "_stream", return_value=123),
+            patch.object(
+                operators,
+                "_boundary",
+                side_effect=[
+                    (7, 0, ()),
+                    (7, 0, ()),
+                    (7, 1, (1,)),
+                    (7, 1, (1,)),
+                    (7, 1, (1,)),
+                    (7, 2, (2,)),
+                ],
+            ),
+        ):
+            hooks = operators.operator_hooks(reg, (op,))
+            outer = begin()
+            inner = begin()
+            hooks.finish(inner, None)
+            self.assertFalse(reg._standalone(7))  # The outer call is still open.
+            self.assertTrue(reg._standalone(8))
+            hooks.finish(outer, None)
+            self.assertTrue(reg._standalone(7))
+            reg._record_use(7, "unmapped", lambda: None, (), {})
+            self.assertFalse(reg.recording(7).stale)
+            self.assertIn("unmapped", reg._pending_errors[7])
+            reg._record_use(7, "unmapped", inside_use, (), {})
+            self.assertIn("nested", reg.recording(7).stale)
+
     def test_reject_metadata_changes_on_return(self):
         for op in (Operator("single", torch_region), Operator("pair", stage, 1)):
             reg = GraphRegistry()
@@ -282,6 +326,7 @@ class TestCaptureBoundaries(CustomTestCase):
                 hooks.finish(frame, None)
                 self.assertIn("layout changed", reg._pending_errors[7][op.key])
                 self.assertIsNone(reg.recording(7).calls[0].last)
+                self.assertFalse(reg._standalone(7))
 
 
 def torch_region(x):

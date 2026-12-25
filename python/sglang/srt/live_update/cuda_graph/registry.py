@@ -113,6 +113,7 @@ class _CaptureRecord:
     calls: list = field(default_factory=list)
     triton: TritonCapture = field(default_factory=TritonCapture)
     stale: str = ""
+    completed_calls: int = 0  # Only validated returns count. Failed observations stay open.
 
 
 @dataclass(eq=False)
@@ -621,11 +622,12 @@ class GraphRegistry:
 
     def _standalone(self, gid):
         # A surrounding operation still needs exact node ownership for overlap checks.
+        capture = self.recording(gid)
         return not (
             self._record_depth
             or self._unary_starts
             or self._gate_starts
-            or self.recording(gid).calls
+            or capture.completed_calls != len(capture.calls)
         )
 
     def _record_use(self, gid, op_id, fn, args, kwargs):
@@ -633,11 +635,11 @@ class GraphRegistry:
         self.reject_operator(gid, op_id, "no graph swap policy")
         capture = self.recording(gid)
         sites = self._pending_sites.setdefault(gid, [])
-        before = len(sites)
+        before = len(sites), len(capture.calls)
         try:
             return self._run_recorded(fn, args, kwargs)
         finally:
-            if len(sites) != before or capture.calls:
+            if (len(sites), len(capture.calls)) != before:
                 capture.stale = "unverifiable nested operator ownership"
 
     def _run_recorded(self, fn, args, kwargs):

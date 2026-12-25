@@ -78,6 +78,16 @@ def _dispose(state):
             graph.backend.cleanup()
 
 
+def _collect_retired_graphs():
+    # A backend rebuild may never query the graph planner. Reclaim templates
+    # when the owning runners retire, preserving any live rollback slot.
+    from sglang.srt.live_update.cuda_graph.registry import prune_retired_graphs
+
+    gc.collect()
+    prune_retired_graphs()
+    torch.cuda.empty_cache()
+
+
 class SchedulerAdapter:
     def __init__(self, scheduler):
         self.scheduler = scheduler
@@ -241,8 +251,7 @@ class SchedulerAdapter:
             return
         _dispose(self._stash.runner)
         self._stash = None
-        gc.collect()
-        torch.cuda.empty_cache()
+        _collect_retired_graphs()
 
     def _detach(self):
         pool._teardown_borrow_pool()
@@ -296,8 +305,7 @@ class SchedulerAdapter:
         if not evict_stash:
             self.runner.attn_backend = self.runner.eager_runner = None
         stages.clear_sglang_lru_caches()
-        gc.collect()
-        torch.cuda.empty_cache()
+        _collect_retired_graphs()
 
     def restore_stashed_cuda_graphs(self, expected_epoch):
         slot = self._stash

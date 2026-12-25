@@ -59,6 +59,7 @@ class Stage(str, enum.Enum):
     POOLS = "pools"
     BACKENDS = "backends"
     GRAPHS = "graphs"
+    WORKER_STATE = "worker_state"  # Built once and retained across graph generations.
     POST_CAPTURE = "post_capture"
     SCHED_INIT = "sched_init"  # outside every marker, after init_model_worker returns
     SERVE = "serve"
@@ -90,6 +91,21 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (SCHED, "Scheduler.__init__"): Stage.SCHED_INIT,
     (RUNNER, "ModelRunner.init_decode_cuda_graph"): Stage.GRAPHS,
     (RUNNER, "ModelRunner.init_prefill_cuda_graph"): Stage.GRAPHS,
+    # The worker keeps these products even when the calling runner is rebuilt.
+    ("kernels/jit/cute_aot_cache.py", "get_jit_cache"): Stage.WORKER_STATE,
+    ("srt/model_executor/runner/base_runner.py", "BaseRunner._warmup"): Stage.WORKER_STATE,
+    # Virtual implementations do not have a static call edge to BaseRunner.
+    ("srt/model_executor/runner/eager_runner.py", "EagerRunner._autotune_buffers"): Stage.WORKER_STATE,
+    ("srt/model_executor/runner/decode_cuda_graph_runner.py", "DecodeCudaGraphRunner._autotune_buffers"): Stage.WORKER_STATE,
+    # Autotuning invokes the normal forward. Its kernels are still replayable.
+    ("srt/model_executor/runner/base_runner.py", "BaseRunner._dummy_run"): Stage.GRAPHS,
+    **{
+        (
+            "srt/distributed/device_communicators/triton_symm_mem_ag.py",
+            "MultimemAllGatherer." + name,
+        ): Stage.WORKER_STATE
+        for name in ("_build", "_create_state", "prebuild")
+    },
     ("srt/layers/cp/base.py", "init_cp_strategy"): Stage.CONSTRUCT,
     (
         "srt/layers/moe/token_dispatcher/standard.py",
@@ -177,6 +193,8 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
     resource_epoch: int = 0
     # Supplied by the rank, never by the patch. Older snapshots grant none.
     managed_slots: tuple[str, ...] = ()
+    # Package-relative compilation inputs. Directory roots end with a slash.
+    worker_sources: tuple[str, ...] = ()
 
     @property
     def is_rank(self) -> bool:
@@ -238,6 +256,8 @@ def record_stage(stage: Stage):
             if _STATE is None or not _STATE.armed:
                 return fn(*args, **kwargs)
             with capture_scope(stage):
+                if stage == Stage.WORKER_STATE and "source_paths" in kwargs:
+                    _STATE.record_sources(kwargs["source_paths"])
                 return fn(*args, **kwargs)
 
         return build
@@ -324,11 +344,22 @@ class _RecorderState:
         self.functions = {}
         self.registered = set()
         self.code_as_data = set()
+        self.worker_sources = set()
         self.kernels = set()
         self.entries = {}
         self.codes = {}
         self.graph_start = self.graph_return = None
         self.graph_calls = {}
+
+    def record_sources(self, paths):
+        # Use the cache's own fingerprint inputs even on disk hits, where no
+        # generator runs. Only package files can be edited by Live Update.
+        with self.lock:
+            for raw in paths:
+                path = Path(raw).resolve()
+                if path.is_relative_to(self.root):
+                    rel = path.relative_to(self.root).as_posix()
+                    self.worker_sources.add(rel + "/" if path.is_dir() else rel)
 
     def key(self, code):
         if code and code.co_filename.startswith(self.root):
@@ -581,6 +612,7 @@ class _RecorderState:
                 loaded_files=tuple(sorted(loaded)),
                 registered=tuple(sorted(self.registered)),
                 code_as_data=tuple(sorted(self.code_as_data)),
+                worker_sources=tuple(sorted(self.worker_sources)),
                 loaded_kernels=tuple(sorted(self.kernels)),
                 weight_manifest_version=self.weight_manifest_version,
                 live_entries=self.entries.copy(),

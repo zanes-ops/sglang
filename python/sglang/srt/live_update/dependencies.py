@@ -207,10 +207,13 @@ class _Facts:
                 eager.append(default)
         self.link(n.body, prefix + n.name, prefix, local)
         for d in n.decorator_list:
-            leaf = (_ref(getattr(d, "func", d), "") or "").rsplit(".", 1)[-1]
+            decorator = _ref(getattr(d, "func", d), "") or ""
+            leaf = decorator.rsplit(".", 1)[-1]
             if leaf == "cache_once" or any(a == leaf and b == "cache_once" for a, _, b in self.imports):
                 self.cache_once.add(prefix + n.name)
-            if leaf in {"cache", "lru_cache", "cached_property"}:
+            # Helpers in a CuTe generator feed a compiled function, even if
+            # the cache missed during startup or predates source tracking.
+            if leaf in {"cache", "lru_cache", "cached_property"} or decorator in {"cute.jit", "cute.kernel"}:
                 self.edges[prefix + n.name].add(INIT)
         return eager
 

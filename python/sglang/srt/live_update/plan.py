@@ -25,7 +25,13 @@ from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagno
 from sglang.srt.live_update.differ import diff_source, graph_output_diff
 from sglang.srt.live_update.edit_guard import CONSTRUCTORS
 from sglang.srt.live_update.kernels import KernelAdapter
-from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord, has_complete_coverage
+from sglang.srt.live_update.recorder import (
+    STAGE_MARKERS,
+    ProcessRole,
+    Stage,
+    StageRecord,
+    has_complete_coverage,
+)
 from sglang.srt.live_update.source_tree import (
     InvalidSourcePathError,
     SourceTree,
@@ -60,6 +66,7 @@ STAGE_LEVEL: dict[Stage, Level] = {
     Stage.POOLS: Level.WARM_RESTART,
     Stage.BACKENDS: Level.MODEL_FORWARD,
     Stage.GRAPHS: Level.MODEL_FORWARD,
+    Stage.WORKER_STATE: Level.WARM_RESTART,
     Stage.POST_CAPTURE: Level.WARM_RESTART,
     Stage.SCHED_INIT: Level.WARM_RESTART,
     Stage.SERVE: Level.RUNTIME,
@@ -262,6 +269,9 @@ class _Evidence:
         self.backend = backend
         self.runtime = runtime
         self.ranks = [r for r in records if r.is_rank]
+        sources = {src for r in self.ranks for src in r.worker_sources}
+        self.worker_files = sources
+        self.worker_dirs = tuple(src for src in sources if src.endswith("/"))
         self.http_files = set()
         self.inactive = set()
         self.http_registered = set()
@@ -344,7 +354,16 @@ class _Evidence:
         if init and not local and path == _GRAPH_RPC and self.native_only and not self.errors:
             # Retain the edge in the impact set so undo rechecks fresh records.
             init = not _dormant_graph_rpc(self.records)
-        if init or local and name.split(".")[-1] in CONSTRUCTORS:
+        # A graph replay cannot rebuild a worker-owned product. Apply the
+        # same floor to direct edits, transitive inputs and inverse checks.
+        if (
+            init
+            or local and name.split(".")[-1] in CONSTRUCTORS
+            or STAGE_MARKERS.get((path, name)) == Stage.WORKER_STATE
+            or Stage.WORKER_STATE in stages
+            or path in self.worker_files
+            or path.startswith(self.worker_dirs)
+        ):
             ob.require(Level.WARM_RESTART)
             reasons.append("LU_DERIVED_STATE")
         if key in consumers[ProcessRole.DETOKENIZER] or key in consumers[ProcessRole.RANK]:

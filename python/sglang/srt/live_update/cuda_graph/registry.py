@@ -794,8 +794,8 @@ class GraphRegistry:
             )
         return sites
 
-    def entries(self) -> list[GraphEntry]:
-        """Live entries; entries of graphs that were reset or collected release their copies."""
+    def prune(self) -> None:
+        """Release dead templates without resolving operator sites on the survivors."""
         alive = []
         for e in self._entries:
             g = e.graph()
@@ -814,13 +814,16 @@ class GraphRegistry:
                 driver.destroy_graph(e.dormant)
             driver.destroy_graph(e.template)
         self._entries = alive
-        for e in alive:
+
+    def entries(self) -> list[GraphEntry]:
+        self.prune()
+        for e in self._entries:
             if e._operator_calls:
                 e.sites = self._resolve_sites(
                     e.template, e.template, (), e.record_errors, e._operator_calls
                 )
                 e._operator_calls = ()
-        return alive
+        return self._entries
 
     def unpatchable(self) -> tuple[str, ...]:
         reasons = _capture_issues(self)
@@ -1038,6 +1041,11 @@ class GraphRegistryView:
 
 
 _REGISTRY: Optional[GraphRegistry] = None
+
+
+def prune_retired_graphs() -> None:
+    if _REGISTRY is not None:
+        _REGISTRY.prune()
 
 
 def enabled() -> bool:

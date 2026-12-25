@@ -2460,6 +2460,11 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        if getattr(self, "live_update_adapter", None) is not None:
+            result_dict["live_weight_source"] = (
+                self.model_config.model_path, get_model().load_format, get_serving().weight_version
+            )
+
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()

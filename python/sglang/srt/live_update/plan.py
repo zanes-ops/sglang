@@ -20,7 +20,7 @@ from sglang.srt.live_update.contracts import (
     ownership,
     worker_region,
 )
-from sglang.srt.live_update.dependencies import INIT, Dependencies, producer
+from sglang.srt.live_update.dependencies import INIT, SCHEDULE_CACHES, Dependencies, producer
 from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
 from sglang.srt.live_update.differ import diff_source, graph_output_diff
 from sglang.srt.live_update.edit_guard import CONSTRUCTORS
@@ -429,6 +429,13 @@ class _Planner:
             # Two headers can reach the same launcher. Merge once but block both.
             if key not in self.resolved:
                 self.slots.update(deps.state_slots(path, name))
+                # Native-only edits switch proxies in place. A Python dependency
+                # can instead change the value stored by the cache itself.
+                if not self.e.native_only and any(name in f.cache_once for f in deps.facts(path)):
+                    if name in SCHEDULE_CACHES.get(path, ()):
+                        self.ob.require(Level.MODEL_FORWARD)
+                    else:
+                        self.reject("LU_DERIVED_STATE", path, name, detail="unmanaged cache_once")
                 ob, reasons = self.e.costs(*key)
                 self.resolved[key] = ob.worker_restart
                 if ob.worker_restart or ob.rebuild_graphs or ob.reenter_event_loop:

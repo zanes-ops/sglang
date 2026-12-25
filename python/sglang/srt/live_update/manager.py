@@ -286,6 +286,8 @@ class RankUpdater:
                 sc.invalidate_cuda_graph_archive()
         if tx.reversing:
             self._undo(tx, step, epoch, reuse)
+            if builds:
+                self.adapters["cuda_jit"].restore_late(builds)
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(graph=graph, slots=plan.reset_slots)
@@ -334,6 +336,8 @@ class RankUpdater:
             )
 
     def _verified(self, tx):
+        if recorder.coverage_lost():
+            raise RuntimeError("Live update lost coverage during rebuild")
         # Shared by rebuild and graph-stash restore. Neither path may skip
         # validating the derived state that can survive into the next request.
         if tx.phase == RankStep.REBUILD_AND_VERIFY:
@@ -356,11 +360,17 @@ class RankUpdater:
                 if tx.reversing or tx.plan.level == Level.MODEL_FORWARD:
                     raise RuntimeError("Graph teardown or undo requires full group recovery")
                 tx.undo()
+                # A peer may have finished SWAP_AND_FLUSH before this rank failed.
+                # Never reopen admission with different prefix trees or allocators.
+                if not self._scheduler.flush_cache():
+                    raise RuntimeError("Cannot restore consistent rank caches")
                 generation = self.resets.run_resets(graph=False, slots=tx.plan.reset_slots)
                 self.resets.verify(generation)
                 self._check_scheduler(tx)
                 self._scheduler.verify_model_signature(tx.signature)
         else:
+            if recorder.coverage_lost():
+                raise RuntimeError("Cannot finalize incomplete live update evidence")
             if not tx.noop:
                 if tx.phase != RankStep.REBUILD_AND_VERIFY:
                     raise RuntimeError("Finalize without verification")
@@ -462,7 +472,7 @@ class RankUpdater:
             payload = plan, old_files or {}, files or {}, kernel_builds, stash_epoch
             return self._reply(tx_id, step, **self._dispatch(tx, step, payload))
         except Exception as exc:  # noqa: BLE001 - rank error envelope
-            corrupted = isinstance(exc, stages.WeightCorruptedError)
+            corrupted = isinstance(exc, stages.WeightCorruptedError) or recorder.coverage_lost()
             if self._tx and self._tx.signature is not None:
                 try:
                     self._scheduler.verify_model_signature(self._tx.signature)
@@ -665,7 +675,7 @@ class LiveUpdateManager:
             )
         return replies
 
-    def _recheck(self, change, replies):
+    def _recheck(self, change, replies, end):
         if tuple(self.host.expected_processes()) != change.roster:
             raise _Failure("stale_prepare")
         fresh = []
@@ -682,6 +692,15 @@ class LiveUpdateManager:
         if change.undo_id and not change.restart:
             if not undo_covered(old.plan, change.old, change.impact, records, change.roster):
                 raise _Failure("stale_history", "Undo no longer covers observed dependencies")
+            paths = [p for p, family in old.plan.kernel_families if family == "cuda_jit"]
+            if paths:
+                view = self.tree.stage_for_plan(_patch(change.new), self.digest)
+                late = self.adapters["cuda_jit"].prepare(
+                    view, paths, _inventory(fresh), deadline_s=_remaining(end),
+                    undo_inventory=old.loaded_kernels,
+                )
+                view.verify_staged()
+                change.prepared = msgspec.structs.replace(old, kernel_builds=tuple(late))
             return
         impact = None if change.undo_id else change.impact
         checked = self._preview(
@@ -783,9 +802,7 @@ class LiveUpdateManager:
             self._unhealthy(exc)
 
     def _publish(self, files, source, target):
-        self.tree.write_bytes(_patch(files), source)
-        if self.tree.active_digest() != target:
-            raise SourceRollbackFailedError("Published source digest mismatch")
+        self.tree.write_bytes(_patch(files), source, expected_digest=target)
 
     def _restore_rejected(self, change, end):
         votes = self._step(change, RankStep.RECOVERY_VOTE, end)
@@ -817,6 +834,8 @@ class LiveUpdateManager:
                     change.stash
                     and not (change.undo_id or change.finalizing or reload)
                     and exc.code == "swap_failed"
+                    # A failed capture may have loaded new specializations without an inverse.
+                    and not any(b.family == "cuda_jit" for b in change.prepared.kernel_builds)
                 ):
                     try:
                         restored = self._restore_rejected(change, min(end, time.monotonic() + _DEFAULT_S))
@@ -842,13 +861,17 @@ class LiveUpdateManager:
         try:
             epoch = "" if change.restart else change.undo_id
             votes = self._step(change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=epoch)
-            self._recheck(change, votes)
+            self._recheck(change, votes, end)
             graph_action = self._graph_vote(change, votes, end)
             _remaining(end)
             self._publish(change.new, self.digest, u.candidate_digest)
         except SourceRollbackFailedError as exc:
             self._unhealthy(exc)
         except Exception as exc:
+            if getattr(exc, "corrupt", False):
+                # A failed probe can damage weights before the source is published.
+                # Keep the ranks gated until repair replaces the worker group.
+                self._unhealthy(exc)
             self._abort(change)
             if change.undo_id and isinstance(exc, _Failure) and exc.code == "swap_failed":
                 self._unhealthy(exc)

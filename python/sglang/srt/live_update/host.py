@@ -60,7 +60,9 @@ class Admission:
 
         if phase not in (Phase.COMMIT, Phase.RESTART, Phase.ROLLBACK):
             return await call()
-        if self.writer or self.active or self.tokenizer.rid_to_state:
+        # Warmup needs the tokenizer's generation gate. Never take the
+        # writer while paused, since it would block /continue_generation.
+        if self.writer or self.active or self.tokenizer.rid_to_state or getattr(self.tokenizer, "is_pause", False):
             return LiveUpdateReqOutput(success=False, error_code="busy", message="Engine is busy")
         self.writer = asyncio.create_task(call())
         self.writer.add_done_callback(self._done)
@@ -92,6 +94,7 @@ class HttpWorkerSupervisor:
     def __init__(self, tokenizer, handles, daemons):
         self.tm, self.handles, self.daemons = tokenizer, handles, daemons
         self.daemon_generation = 0
+        self.disk_source = None
         self.deadline = None
         self.waiters = {}
 
@@ -202,6 +205,22 @@ class HttpWorkerSupervisor:
             self._on_loop(self._warm(), self.deadline - time.monotonic())
             self.check_workers(self.deadline - time.monotonic())
 
+        if self.disk_source is not None:
+            from copy import deepcopy
+
+            from sglang.srt.arg_groups.overrides import declare_resolution
+
+            path, fmt = self.disk_source
+            version = self.tm.config_value("weight_version")
+            # Keep the published HTTP configuration immutable. Children consume
+            # resolved declarations, even when the original CLI fields differ.
+            args = deepcopy(self.tm.server_args)
+            declare_resolution(
+                args, "live_update.disk", model_path=path, load_format=fmt,
+                served_model_name=self.tm.served_model_name, weight_version=version,
+            )
+            self.handles.server_args = args
+            self.handles.disk_source = (path, fmt, version)
         self.coordinator.warm_restart(deadline=self.deadline, ready=ready, **kwargs)
 
     def refresh_daemons(self, digest, generation):

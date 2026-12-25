@@ -27,6 +27,10 @@ _WEIGHT = re.compile(
 _TYPE_CHECKING = {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
 _REGISTRY = {"EntryClass", "ModelRegistry", "register_model"}
 INIT = "<initialization>"
+# Only derived schedules can be dropped without retiring a module or GPU owner.
+SCHEDULE_CACHES = {
+    "kernels/ops/layernorm/norm.py": ("_schedule_rmsnorm", "precompile_rmsnorm"),
+}
 _PROCESS_TARGETS = {
     "srt/managers/scheduler.py": "run_scheduler_process",
     "srt/managers/data_parallel_controller.py": "run_data_parallel_controller_process",
@@ -158,6 +162,7 @@ class _Facts:
         self.classes = set()
         self.moe_forwards = set()
         self.local_calls = set()
+        self.cache_once = set()
         self.lazy = defaultdict(set)
         self.lazy_inputs = defaultdict(set)
         self.tuples = set()
@@ -203,6 +208,8 @@ class _Facts:
         self.link(n.body, prefix + n.name, prefix, local)
         for d in n.decorator_list:
             leaf = (_ref(getattr(d, "func", d), "") or "").rsplit(".", 1)[-1]
+            if leaf == "cache_once" or any(a == leaf and b == "cache_once" for a, _, b in self.imports):
+                self.cache_once.add(prefix + n.name)
             if leaf in {"cache", "lru_cache", "cached_property"}:
                 self.edges[prefix + n.name].add(INIT)
         return eager

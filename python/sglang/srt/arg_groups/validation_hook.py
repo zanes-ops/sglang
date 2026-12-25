@@ -390,6 +390,7 @@ def validate_live_update(server_args: Any) -> None:
         "enable_torch_compile",
         "use_ray",
         "grpc_mode",
+        "enable_pd_role_switch",
     )
     errors.extend("--" + k.replace("_", "-") for k in single if getattr(cfg, k) > 1)
     errors.extend("--" + k.replace("_", "-") for k in excluded if getattr(cfg, k))

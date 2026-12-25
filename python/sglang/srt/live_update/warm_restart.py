@@ -41,6 +41,7 @@ class WarmRestartHandles:
     watchdog: object = None
     generation: int = 0
     weight_tracker: WeightCacheGenerationTracker = field(default_factory=WeightCacheGenerationTracker)
+    disk_source: tuple | None = None
 
 
 def terminate_worker_group_simultaneously(pids, *, kill_fn=os.kill, reap_fn=None):
@@ -109,6 +110,11 @@ class WarmRestartCoordinator:
         group.all_child_pids.extend(p.pid for p in detok)
         tm, template = h.init_tokenizer_manager_fn(args, ports)
         group.wait_for_ready(**({"deadline": deadline} if deadline else {}))
+        if h.disk_source is not None and (
+            len(group.scheduler_infos) != len(schedulers)
+            or any(r.get("live_weight_source") != h.disk_source for r in group.scheduler_infos)
+        ):
+            raise RuntimeError("Restarted ranks did not confirm the current disk weights")
         info = group.scheduler_infos[0]
         tm.max_req_input_len = info["max_req_input_len"]
         if "max_req_len" in info:

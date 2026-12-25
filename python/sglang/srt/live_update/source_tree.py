@@ -551,7 +551,8 @@ class SourceTree:
         return undo
 
     def write_bytes(
-        self, files: Mapping[str, bytes | None], base_digest: str | None = None
+        self, files: Mapping[str, bytes | None], base_digest: str | None = None,
+        *, expected_digest: str | None = None,
     ) -> dict[str, bytes | None]:
         self._preflight(files, base_digest)
         undo = {p: self.read_bytes(p) for p in files}
@@ -561,6 +562,9 @@ class SourceTree:
                 applied.append(p)
                 self._replace(self._target(p), data)
             importlib.invalidate_caches()
+            # Keep the undo bytes until the post-write scan has succeeded.
+            if expected_digest is not None and self.active_digest() != expected_digest:
+                raise StaleTreeError("Published source digest mismatch")
         except BaseException as exc:
             failures = []
             for p in reversed(applied):
@@ -568,6 +572,13 @@ class SourceTree:
                     self._replace(self._target(p), undo[p])
                 except Exception as failure:  # noqa: BLE001 - attempt every undo
                     failures.append((p, str(failure)))
+            if expected_digest is not None:
+                try:
+                    importlib.invalidate_caches()
+                    if self.active_digest() != base_digest:
+                        raise StaleTreeError("Restored source digest mismatch")
+                except Exception as failure:
+                    failures.append(("verification", str(failure)))
             if failures:
                 raise SourceRollbackFailedError(f"Source rollback failed {failures}") from exc
             raise

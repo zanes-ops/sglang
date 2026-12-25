@@ -808,6 +808,12 @@ def replace_cuda_jit_spec(sid: str, token: str) -> None:
                 state.flush()
 
 
+def coverage_lost() -> bool:
+    # Check the live scope again at the rank barrier, without copying all records.
+    state = _STATE
+    return bool(state and (state.gap or state.active))
+
+
 def snapshot() -> StageRecord | None:
     return _STATE.snapshot() if _STATE else None
 

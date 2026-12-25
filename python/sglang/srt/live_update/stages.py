@@ -312,6 +312,15 @@ def _cuda_refs(value, depth=0):
 
 
 def clear_sglang_lru_caches(*, preserve_cuda_tensors=False, pinned_cuda_tensors=None):
+    from sglang.srt.live_update.dependencies import SCHEDULE_CACHES
+    from sglang.srt.live_update.source_tree import _module
+
+    for path, names in SCHEDULE_CACHES.items():
+        if module := sys.modules.get(_module(path)):
+            for name in names:
+                if fn := vars(module).get(name):
+                    fn._sglang_cache_clear()
+
     wrappers = {v for v in sglang_objects() if type(v).__name__ == "_lru_cache_wrapper"}
     cleared = 0
     for wrapper in wrappers:

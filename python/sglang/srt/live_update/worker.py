@@ -145,9 +145,17 @@ class SchedulerAdapter:
         while self.closed and not self.scheduler.gracefully_exit:
             self.scheduler.ingest_requests()
 
+    weights_replayable = True
+
     def is_fully_idle(self):
         updater = getattr(self.scheduler, "weight_updater", None)
-        return not self.held and not getattr(updater, "offload_tags", None) and self.scheduler.is_fully_idle()
+        return (
+            self.weights_replayable
+            and not self.held
+            and not getattr(updater, "_session", None)
+            and not getattr(updater, "offload_tags", None)
+            and self.scheduler.is_fully_idle()
+        )
 
     def set_live_update_gate(self, closed):
         self.closed = closed

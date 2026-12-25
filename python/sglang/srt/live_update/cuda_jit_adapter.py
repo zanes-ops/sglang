@@ -259,8 +259,14 @@ class CudaJitKernelAdapter(KernelAdapter):
     def owns(self, path):
         return path.startswith("kernels/jit/") and path.endswith((".cu", ".cuh"))
 
-    def prepare(self, staged_tree, changed_paths, active_kernels=(), *, deadline_s=None):
+    def prepare(self, staged_tree, changed_paths, active_kernels=(), *, deadline_s=None, undo_inventory=None):
         complete, tokens = parse_manifest_tokens(active_kernels)
+        if undo_inventory is not None:
+            # The original journal covers builds active at prepare, not later specializations.
+            _, covered = parse_manifest_tokens(undo_inventory)
+            if not complete or not covered.keys() <= tokens.keys():
+                raise RuntimeError("Incomplete CUDA JIT undo inventory")
+            tokens = {sid: path for sid, path in tokens.items() if sid not in covered}
         changed_paths = set(changed_paths)
         jobs, touched = [], set()
         for sid, path in tokens.items():
@@ -273,7 +279,10 @@ class CudaJitKernelAdapter(KernelAdapter):
                     raise RuntimeError(f"Invalid CUDA JIT inventory: {sid}")
                 jobs.append(mf)
                 touched.update(hits)
-        if not complete or not jobs or touched != changed_paths:
+        if undo_inventory is not None:
+            if not jobs:
+                return []
+        elif not complete or not jobs or touched != changed_paths:
             raise RuntimeError("Missing active CUDA JIT dependencies")
         live = Path(self.live or (Path(staged_tree.root) / "kernels/jit")).resolve()
         artifacts = self.root or Path(staged_tree.root).parent / "cuda_jit_artifacts"
@@ -281,7 +290,7 @@ class CudaJitKernelAdapter(KernelAdapter):
         with tempfile.TemporaryDirectory(dir=artifacts) as tmp:
             staged = Path(tmp, "jit")
             shutil.copytree(live, staged, ignore=shutil.ignore_patterns("__pycache__"))
-            for p in touched:
+            for p in changed_paths:
                 (staged / p.removeprefix("kernels/jit/")).write_bytes(staged_tree.read_bytes(p))
             builds = self._compile_batch(live, staged, artifacts.resolve(), jobs, deadline_s)
         validate_kernel_builds(builds)
@@ -293,6 +302,13 @@ class CudaJitKernelAdapter(KernelAdapter):
                 if digest != hashlib.sha256(staged_tree.read_bytes(path)).hexdigest():
                     raise RuntimeError(f"CUDA JIT dependency drift: {path}")
         return builds
+
+    def restore_late(self, builds):
+        # A shape first encountered on another TP rank need not be loaded here.
+        local = [b for b in builds if b.name.removeprefix("cuda_jit:") in _RUNTIME.active]
+        if local:
+            self.activate(local)
+            self.verify(local)
 
     def _compile_batch(self, live, staged, artifacts, jobs, deadline_s):
         # Only the graph flag belongs in both the baseline and candidate build environments.

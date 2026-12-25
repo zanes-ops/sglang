@@ -147,6 +147,10 @@ class GraphEntry:
     observed_operators: dict = field(default_factory=dict, repr=False)
     # Only clone-owned handles. Finalize once, before exposing this entry.
     _operator_calls: tuple = field(default=(), repr=False)
+    # Pins follow the executable, even while this entry is outside the serving cohort.
+    _pins: dict = field(default_factory=dict, repr=False)
+    _dormant_pins: Optional[dict] = field(default=None, repr=False)
+    _failed_pins: Optional[dict] = field(default=None, repr=False)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""

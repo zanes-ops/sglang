@@ -1,8 +1,10 @@
 """Fail closed on missing observation, unsafe layouts or unrelated edits."""
 
+import gc
 import struct
 import sys
 import unittest
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -41,6 +43,84 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 def stage(x, out):
     out.copy_(x)
+
+
+class TestGraphPinLifetime(CustomTestCase):
+    def test_repeated_patch_keeps_only_live_and_inverse(self):
+        from sglang.srt.live_update.cuda_graph import updater as up
+        from sglang.srt.live_update.cuda_graph.registry import GraphEntry
+
+        class Owner:
+            pass
+
+        entry = GraphEntry(lambda: object(), 1, "decode", installed=7)
+        step = GraphStep(up.CudaGraphUpdater())
+        owners, buffers = weakref.WeakSet(), weakref.WeakSet()
+        swap = SimpleNamespace(old=SimpleNamespace(func=0), new=None, launch=None)
+        gp = SimpleNamespace(
+            action=GraphAction.PATCH, swaps=[swap], edits=(), region_swaps=()
+        )
+
+        def args(k):
+            value = Owner()
+            buffers.add(value)
+            return value
+
+        def commit(i):
+            owner = Owner()
+            owners.add(owner)
+            swap.old.func = i
+            swap.new = SimpleNamespace(func=i + 1)
+            receipt = up.GraphReceipt(gp.action)
+            step.updater._apply_entry(entry, [9], gp, [], receipt, {})
+            receipt._keep.append(owner)
+            step._receipts.append(receipt)
+            step.retire(keep=1)
+
+        def kernel(node):
+            return SimpleNamespace(func=swap.old.func)
+
+        with (
+            patch.object(up.torch.cuda, "synchronize", lambda: None),
+            patch.object(driver, "kernel_node_at", kernel),
+            patch.object(up.arguments, "OwnedArgs", args),
+            patch.object(up.arguments, "node_params", lambda *a, **k: object()),
+            patch.object(driver, "set_params", lambda *a: None),
+            patch.object(driver, "exec_update", lambda *a: (True, "")),
+        ):
+            for i in range(1, 129):
+                commit(i)
+            gc.collect()
+            self.assertEqual((len(owners), step.pending), (2, 1))
+            self.assertLessEqual(len(buffers), 2)
+            self.assertEqual(entry._pins[9].func, 129)
+            step.undo()
+            self.assertEqual(entry._pins[9].func, 128)
+            self.assertEqual(len(owners), 1)
+
+    def test_clone_splice_and_dormant_have_distinct_owners(self):
+        from sglang.srt.live_update.cuda_graph import updater as up
+        from sglang.srt.live_update.cuda_graph.registry import GraphEntry
+
+        pins = up._LaunchPins({}, [object()])
+        pins.bind(7, 11, object())
+        pins.bind(8, 12, object())
+        e = GraphEntry(lambda: object(), 1, "decode", _pins=pins.nodes)
+        edited = up._LaunchPins(e._pins, [object()])
+        site = SimpleNamespace(nodes=(7,), schedule_only=False)
+        with patch.object(driver, "find_in_clone", lambda n, graph: n + 10):
+            edited.clone(2, [(site, (), False)])
+        self.assertEqual(set(edited.nodes), {18})
+        self.assertIs(edited.nodes[18].args, e._pins[8].args)
+        edited.bind(17, 13, object())
+        old = up._Installed(e, 1, 0, 3, [], {}, e._pins)
+        e._pins = edited.nodes
+        old.release_previous()
+        self.assertIs(e._dormant_pins[7].owners, pins.nodes[7].owners)
+        self.assertIsNot(e._pins[17].owners, e._dormant_pins[7].owners)
+        again = up._LaunchPins(e._pins, [])
+        again.bind(17, 13, object())
+        self.assertIs(again.nodes[17].owners, e._pins[17].owners)
 
 
 class TestCaptureBoundaries(CustomTestCase):

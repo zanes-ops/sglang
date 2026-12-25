@@ -72,6 +72,47 @@ _CHILD_LEAVES = frozenset(("memset", "memcpy", "empty"))
 _NON_KERNEL_LEAVES = topology.BOUNDARY_KINDS | _CHILD_LEAVES
 
 
+@dataclass(frozen=True, slots=True)
+class _LaunchPin:
+    node: object
+    func: int
+    args: object
+    owners: list
+
+
+class _LaunchPins:
+    """One template under construction. Key by node, not by update number."""
+
+    def __init__(self, previous, owners):
+        self.nodes = previous.copy()
+        self._owners = owners
+        # Rebinding parameters alone can keep the same private CUfunction alive.
+        self._existing = {p.func: p.owners for p in previous.values() if p.owners}
+
+    def bind(self, node, func, args):
+        self.nodes[int(node)] = _LaunchPin(
+            node, func, args, self._existing.get(func, self._owners)
+        )
+
+    def clone(self, work, edits=()):
+        # Resolve surviving nodes before splicing: CUDA can recycle a removed
+        # node's handle immediately. Replacement chains get their own pins.
+        replaced = {
+            int(n) for site, _, _ in edits if not site.schedule_only for n in site.nodes
+        }
+        remapped = {}
+        for key, pin in self.nodes.items():
+            if key not in replaced:
+                node = driver.find_in_clone(pin.node, work)
+                remapped[int(node)] = replace(pin, node=node)
+        self.nodes = remapped
+
+    def chain(self, nodes, chain):
+        for node, spec in zip(nodes, chain, strict=True):
+            if spec.kind == "kernel":
+                self.bind(node, spec.func, spec.args_buf)
+
+
 @dataclass
 class _Patched:
     entry: GraphEntry
@@ -80,6 +121,14 @@ class _Patched:
     attr_undo: list = field(default_factory=list)
     memset_undo: list = field(default_factory=list)
     published: bool = False
+    old_pins: dict = field(default_factory=dict, repr=False)
+
+    def save(self, node, old, args):
+        self.undo.append((node, arguments.node_params(old, args)))
+        previous = self.old_pins.get(int(node))
+        self.old_pins[int(node)] = _LaunchPin(
+            node, old.func, args, previous.owners if previous else []
+        )
 
     def release_backup(self):
         if self.attr_backup is not None:
@@ -99,7 +148,10 @@ class _Patched:
                 ok, why = driver.exec_update(self.entry.exec(), self.entry.template)
                 if not ok:
                     raise RuntimeError(f"cuGraphExecUpdate {why}")
+            self.entry._pins = self.old_pins
         except Exception as exc:
+            # A partial restore can reference either set until the stale graph dies.
+            self.entry._failed_pins = self.old_pins
             self.entry.stale = f"undo failed ({exc}); recapture it"
             raise GraphRollbackError(self.entry.stale) from exc
         finally:
@@ -114,6 +166,7 @@ class _Installed:
     new_exec: int
     old_sites: list[OpSite]
     old_scratch: dict[str, torch.Tensor] = field(repr=False)
+    old_pins: dict = field(repr=False)
     _released: bool = False
 
     def release_previous(self):
@@ -125,6 +178,7 @@ class _Installed:
             driver.destroy_exec(self.old_exec)
         elif self.entry.graph() is not None and self.entry.dormant is None:
             self.entry.dormant = self.old_template
+            self.entry._dormant_pins = self.old_pins
             return
         driver.destroy_graph(self.old_template)
 
@@ -145,9 +199,9 @@ class GraphReceipt:
     previous_builds: tuple[KernelBuild, ...] = ()
     _patched: list = field(default_factory=list, repr=False)
     _installs: list = field(default_factory=list, repr=False)
-    _keep: list = field(
-        default_factory=list, repr=False
-    )  # argument buffers the edited nodes were set from
+    # GraphStep adds compiled owners after publication. Updated nodes share
+    # this list, so retirement must detach the receipt without clearing it.
+    _keep: list = field(default_factory=list, repr=False)
 
     def summary(self) -> dict:
         return dict(
@@ -333,8 +387,6 @@ class CudaGraphUpdater:
     ):
         self.registry = registry or get_registry()
         self._splicer = native.load_splicer() if native_splice else None
-        # Argument buffers of retired receipts: nodes were set from them, so they outlive the receipt.
-        self._retired_args: list = []
 
     def inventory(
         self,
@@ -648,7 +700,7 @@ class CudaGraphUpdater:
         )
 
     @staticmethod
-    def _write_chain(nodes, chain, keep, undo=None):
+    def _write_chain(nodes, chain, pins, undo=None):
         """Journal before mutation only when changing a live template."""
         for node, spec in zip(nodes, chain, strict=True):
             if spec.kind == "memset":
@@ -659,27 +711,26 @@ class CudaGraphUpdater:
             if undo is not None:
                 old = driver.kernel_node_at(node)
                 args = arguments.OwnedArgs(old)
-                keep.append(args)
-                undo.undo.append((node, arguments.node_params(old, args)))
+                undo.save(node, old, args)
                 del old
                 undo.attr_undo.append(
                     (node, driver.find_in_clone(node, undo.attr_backup))
                 )
-            if spec.args_buf is not None:
-                keep.append(spec.args_buf)
+            pins.bind(node, spec.func, spec.args_buf)
             driver.set_params(node, spec.params)
             if spec.src_node is not None:
                 driver.copy_node_attributes(node, spec.src_node)
 
-    def _patch(self, entry, targets, gp, edits, receipt):
+    def _patch(self, entry, targets, gp, edits, receipt, pins):
         # Register before the first mutation, including partial failures.
-        rec = _Patched(entry, driver.clone(entry.template) if edits else None)
-        receipt._patched.append(rec)
-        receipt.nodes += self._edit(
-            entry.template, gp, rec.undo, receipt._keep, targets=targets
+        rec = _Patched(
+            entry, driver.clone(entry.template) if edits else None, old_pins=entry._pins
         )
+        receipt._patched.append(rec)
+        entry._pins = pins.nodes
+        receipt.nodes += self._edit(entry.template, gp, rec, pins, targets=targets)
         for site, chain, _ in edits:
-            self._write_chain(site.nodes, chain, receipt._keep, rec)
+            self._write_chain(site.nodes, chain, pins, rec)
             receipt.nodes += len(chain)
         rec.published, why = driver.exec_update(entry.exec(), entry.template)
         if not rec.published and not edits:
@@ -697,8 +748,9 @@ class CudaGraphUpdater:
             work, mapped, pdl_safe=False, serialize_outputs=True
         )
 
-    def _edit_clone(self, entry, work, gp, edits, receipt):
-        receipt.nodes += self._edit(work, gp, None, receipt._keep)
+    def _edit_clone(self, entry, work, gp, edits, receipt, pins):
+        pins.clone(work, edits)
+        receipt.nodes += self._edit(work, gp, None, pins)
         overrides, regions, serialize = {}, [], set()
         for site, chain, pdl_safe in edits:
             if site.schedule_only:
@@ -716,21 +768,16 @@ class CudaGraphUpdater:
             if site.region_signature:
                 # Adjacent regions must be spliced together, after all schedule edits.
                 regions.append((id(site), (site.nodes, chain)))
-                receipt._keep.extend(
-                    s.args_buf for s in chain if s.args_buf is not None
-                )
                 continue
             nodes = _clone_nodes(site.nodes, work)
             if self._fits(nodes, chain):
-                self._write_chain(nodes, chain, receipt._keep)
+                self._write_chain(nodes, chain, pins)
                 if not pdl_safe:
                     serialize.update(map(int, nodes))
             else:
-                receipt._keep.extend(
-                    s.args_buf for s in chain if s.args_buf is not None
-                )
                 try:
                     nodes = topology.splice_chain(work, nodes, chain, pdl_safe=pdl_safe)
+                    pins.chain(nodes, chain)
                 except ValueError as exc:
                     raise GraphUpdateRefused(
                         f"{entry.tag}: op {site.op}: {exc}"
@@ -743,26 +790,30 @@ class CudaGraphUpdater:
                 created = self._splice_regions(work, list(batch), receipt)
             except ValueError as exc:
                 raise GraphUpdateRefused(f"{entry.tag}: region: {exc}") from exc
-            for key, nodes in zip(keys, created, strict=True):
+            for key, nodes, (_, chain) in zip(keys, created, batch, strict=True):
+                pins.chain(nodes, chain)
                 overrides[key] = tuple(nodes)
         return overrides
 
     def _apply_entry(self, entry, targets, gp, edits, receipt, workspaces):
         fits = all(self._fits(site.nodes, chain) for site, chain, _ in edits)
         patch = gp.action is GraphAction.PATCH and fits
-        if patch and self._patch(entry, targets, gp, edits, receipt):
+        pins = _LaunchPins(entry._pins, receipt._keep)
+        if patch and self._patch(entry, targets, gp, edits, receipt, pins):
             return
         work = driver.clone(entry.template)
         try:
             if patch:
                 # ExecUpdate refused. Install the edited clone and restore the original.
+                pins.clone(work)
                 receipt._patched.pop().restore()
-                self._install(entry, work, receipt)
+                overrides = None
             else:
-                overrides = self._edit_clone(entry, work, gp, edits, receipt)
-                self._install(entry, work, receipt, site_overrides=overrides)
-                if entry in workspaces:
-                    entry.scratch = workspaces[entry]
+                overrides = self._edit_clone(entry, work, gp, edits, receipt, pins)
+            self._install(entry, work, receipt, site_overrides=overrides)
+            entry._pins = pins.nodes
+            if not patch and entry in workspaces:
+                entry.scratch = workspaces[entry]
         except Exception:
             driver.destroy_graph(work)
             raise
@@ -867,6 +918,7 @@ class CudaGraphUpdater:
             e.template = rec.old_template
             e.sites = rec.old_sites
             e.scratch = rec.old_scratch
+            e._pins = rec.old_pins
         failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
@@ -898,10 +950,9 @@ class CudaGraphUpdater:
             rec.release_previous()
         for rec in receipt._patched:
             rec.release_backup()
-        self._retired_args += receipt._keep
         receipt._installs.clear()
         receipt._patched.clear()
-        receipt._keep.clear()
+        receipt._keep = []
         receipt.retired = True
 
     def references(self, receipts: Sequence[GraphReceipt] = ()) -> collections.Counter:
@@ -1029,7 +1080,7 @@ class CudaGraphUpdater:
             raise GraphUpdateRefused("; ".join(reasons))
 
     def _edit(
-        self, template, gp: GraphPlan, undo: Optional[list], keep: list, *, targets=None
+        self, template, gp: GraphPlan, undo: Optional[_Patched], pins: _LaunchPins, *, targets=None
     ) -> int:
         """Apply the swaps, then the topology edits, to ``template``; returns the nodes changed."""
         n = 0
@@ -1043,9 +1094,9 @@ class CudaGraphUpdater:
             if swap is None:
                 continue
             args = arguments.OwnedArgs(k)
-            keep.append(args)
             if undo is not None:
-                undo.append((node, arguments.node_params(k, args)))
+                undo.save(node, k, args)
+            pins.bind(node, swap.new.func, args)
             params = arguments.node_params(
                 k, args, func=swap.new.func, launch=swap.launch
             )
@@ -1069,10 +1120,10 @@ class CudaGraphUpdater:
                     continue
                 for k in matches:
                     args = arguments.OwnedArgs(k)
-                    keep.append(args)
-                    topology.add_copy_after(
+                    copy = topology.add_copy_after(
                         template, k.node, arguments.node_params(k, args)
                     )
+                    pins.bind(copy, k.func, args)
                     n += 1
         return n
 
@@ -1121,6 +1172,7 @@ class CudaGraphUpdater:
                 new_exec,
                 old_sites=old_sites,
                 old_scratch=e.scratch,
+                old_pins=e._pins,
             )
         )
         e.template, e.sites = template, sites

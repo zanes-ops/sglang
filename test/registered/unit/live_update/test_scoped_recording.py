@@ -75,6 +75,26 @@ def seal_rank():
     assert recorder.finish_warmup()
 
 
+def test_worker_state_respects_nested_forward_and_source_boundaries(armed, tmp_path):
+    folder = tmp_path / "ops"
+    folder.mkdir()
+
+    @record_stage(Stage.WORKER_STATE)
+    def initialize(*, source_paths):
+        armed["ignored"]()
+        armed["graph"]()
+
+    with capture_scope(Stage.GRAPHS):
+        initialize(source_paths=(folder, tmp_path / "desc.py", tmp_path.parent))
+    seal_rank()
+    rec = recorder.snapshot()
+    assert rec.worker_sources == ("desc.py", "ops/")
+    assert Stage.WORKER_STATE in rec.functions[PATH + "::ignored"]
+    assert set(rec.functions[KEY]) == {Stage.GRAPHS}
+    caps = build_capabilities([rec], backend_certified=True, allow_live_runtime=True)
+    assert {item.symbol for item in caps.live_entries} == {"step", "graph"}
+
+
 def test_scopes_activate_without_wrapper_and_restart_recording(armed, tmp_path):
     seal_rank()
     assert sys.monitoring.get_events(recorder._STATE.tool_id) == 0

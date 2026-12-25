@@ -17,6 +17,7 @@ from sglang.srt.live_update.plan import (
     Plan,
     evaluate_apply_policy,
     plan,
+    undo_covered,
 )
 from sglang.srt.live_update.recorder import LiveEntry, ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.source_tree import SourceTree
@@ -827,6 +828,69 @@ def test_multihop_weight_dependencies_in_both_revisions(tmp_path):
         assert any(d.symbol == "load_weights" for d in result.diagnostics)
     tree.write({bridge: importer})
     assert plan([edit(LAYER, old)], [rank()], tree, **FLAGS).reload_weights
+
+
+@pytest.mark.parametrize(
+    "path,symbol",
+    [
+        ("srt/model_executor/runner/base_runner.py", "BaseRunner._warmup"),
+        ("srt/model_executor/runner/eager_runner.py", "EagerRunner._autotune_buffers"),
+        (
+            "srt/distributed/device_communicators/triton_symm_mem_ag.py",
+            "MultimemAllGatherer._build",
+        ),
+    ],
+)
+def test_worker_builders_are_not_replayed_by_recapture(path, symbol):
+    # Old recordings may have observed the builder only in the graph scope.
+    rec = rank(f"{path}::{symbol}", (Stage.GRAPHS,))
+    assert not build_capabilities([rec], **FLAGS).live_entries
+    result = plan([insert(path, symbol)], [rec], **FLAGS)
+    assert result.level == Level.WARM_RESTART and not result.reload_weights
+    assert "LU_DERIVED_STATE" in codes(result)
+    assert not evaluate_apply_policy(result).allowed
+    assert evaluate_apply_policy(result, allow_fallback=True).action == "restart"
+
+
+def test_compile_inputs_union_across_ranks_and_recheck_on_undo(tmp_path):
+    path = "kernels/ops/attention/generated/desc.py"
+    key = path + "::descriptor"
+    before = "def descriptor(x): return x + 1"
+    recs = [rank(key, (Stage.GRAPHS,), rank=i) for i in range(2)]
+    impact = set()
+    change = edit(path, before)
+    previous = plan([change], recs, **FLAGS, _impact=impact)
+    assert previous.live_eligible and previous.level == Level.MODEL_FORWARD
+    for source in (path, "kernels/ops/attention/generated/"):
+        active = [recs[0], msgspec.structs.replace(recs[1], worker_sources=(source,))]
+        assert not build_capabilities(active, **FLAGS).live_entries
+        assert plan([change], active, **FLAGS).level == Level.WARM_RESTART
+        assert not undo_covered(previous, {path: before}, impact, active, ())
+    sibling = path.replace("generated/", "generated_extra/")
+    assert plan(
+        [edit(sibling, before)],
+        [rank(sibling + "::descriptor", (Stage.FWD,), worker_sources=(source,))],
+        **FLAGS,
+    ).live_eligible
+
+
+def test_ordinary_helper_feeding_compiled_or_worker_state(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    helper = "def compute(x): return x + 1"
+    rec = rank(LAYER + "::compute", (Stage.FWD,))
+    for path, consumer in (
+        ("kernels/ops/example.py", "@cute.jit\ndef generate(x): return compute(x)"),
+        (
+            "srt/model_executor/runner/base_runner.py",
+            "class BaseRunner:\n    def _warmup(self): return compute(4)",
+        ),
+    ):
+        src = "from sglang.srt.layers.example import compute\n" + consumer
+        tree.write({LAYER: helper, path: src})
+        result = plan([edit(LAYER, helper)], [rec], tree, **FLAGS)
+        assert result.level == Level.WARM_RESTART and not result.reload_weights
+        assert "LU_DERIVED_STATE" in codes(result)
+        tree.write({path: None})
 
 
 def test_unregistered_state_cannot_be_mutated_through_existing_assignments():

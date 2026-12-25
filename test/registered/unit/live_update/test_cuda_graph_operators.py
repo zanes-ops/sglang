@@ -46,6 +46,35 @@ def stage(x, out):
 
 
 class TestGraphPinLifetime(CustomTestCase):
+    def test_runner_retirement_releases_templates_without_planning(self):
+        from sglang.srt.live_update import worker
+        from sglang.srt.live_update.cuda_graph import registry
+
+        class Graph:
+            def raw_cuda_graph_exec(self):
+                return self.handle
+
+        reg = GraphRegistry()
+        graphs = [Graph() for _ in range(4)]
+        for i, graph in enumerate(graphs):
+            graph.handle = i
+            reg._entries.append(registry.GraphEntry(weakref.ref(graph), 10 + i, "decode"))
+        # The first graph was reset, the second was collected. Keep the live
+        # and stashed pair and defer their operator-site resolution.
+        del graphs[1]
+        reg._entries[-1]._operator_calls = (object(),)
+        with (
+            patch.object(registry, "_REGISTRY", reg),
+            patch.object(reg, "_resolve_sites") as resolve,
+            patch.object(driver, "destroy_graph") as destroy,
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            worker._collect_retired_graphs()
+            worker._collect_retired_graphs()
+            self.assertEqual([e.template for e in reg._entries], [12, 13])
+            self.assertEqual([c.args[0] for c in destroy.call_args_list], [10, 11])
+            resolve.assert_not_called()
+
     def test_repeated_patch_keeps_only_live_and_inverse(self):
         from sglang.srt.live_update.cuda_graph import updater as up
         from sglang.srt.live_update.cuda_graph.registry import GraphEntry

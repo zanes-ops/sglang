@@ -881,6 +881,7 @@ def test_admin_startup_exclusions_are_validated_at_launch(monkeypatch):
             vh.validate_live_update(cfg)
         for key, value in {
             "weight_cache_mode": "client",
+            "enable_pd_role_switch": True,
             "skip_tokenizer_init": True,
             "cuda_graph_persistence": "save",
             "cuda_graph_persistence_config": {},
@@ -988,7 +989,10 @@ def test_runtime_failure_preserves_previous_graph(engine, monkeypatch):
     tree, group, mgr = engine
     assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "+2")}).success
     with monkeypatch.context() as m:
-        m.setattr(group.ranks[0], "flush_cache", lambda: False)
+        # The original flush fails once. A successful abort must flush every
+        # rank again before the previous graph can safely be restored.
+        transient = iter((False, True))
+        m.setattr(group.ranks[0], "flush_cache", lambda: next(transient))
         assert not mgr.commit(
             tree.digest(), files={SAMPLER: SAMPLE.replace("+1", "+2")}
         ).success
@@ -1975,3 +1979,179 @@ def test_python_swap_rechecks_the_live_binding_without_recompiling(monkeypatch):
     with pytest.raises(swap.Refused, match="Verification failed"):
         swap.apply(module, old, new)
     assert module.run() == 1
+
+
+def test_runtime_abort_requires_every_rank_to_flush(engine, monkeypatch):
+    tree, group, mgr = engine
+    original = mgr.digest
+    patch = {SAMPLER: SAMPLE.replace("+1", "+7")}
+    first, last = group.ranks
+
+    def missing(*args):
+        raise swap.Refused("only rank 1 lacks a binding")
+
+    monkeypatch.setattr(last.updater, "_swap", missing)
+    assert mgr.commit(original, files=patch).error_code == "swap_failed"
+    assert (first.flushes, last.flushes) == (2, 1)
+    assert mgr.status().ready and tree.digest() == original
+    monkeypatch.setattr(last, "flush_cache", lambda: False)
+    assert mgr.commit(original, files=patch).error_code == "unhealthy"
+    assert not mgr.status().ready and tree.digest() == original
+
+
+def test_corrupt_graph_plan_keeps_gates_closed(graph_votes, monkeypatch):
+    from sglang.srt.live_update import graph_bridge
+
+    tree, group, mgr, _ = graph_votes
+    initial = mgr.digest
+
+    def bad_probe(*args):
+        raise stages.WeightCorruptedError("probe damaged model")
+
+    monkeypatch.setattr(graph_bridge, "prepare", bad_probe)
+    resp = mgr.commit(initial, files={MODEL: OLD.replace("+1", "+2")})
+    assert resp.error_code == "unhealthy" and not mgr.status().ready
+    assert tree.digest() == initial and all(r.closed for r in group.ranks)
+    assert mgr.restart().success and group.restarts[-1]["reload_weights"]
+
+
+def test_lost_observation_cannot_finalize_or_use_stash(engine, monkeypatch):
+    tree, group, mgr = engine
+    initial = mgr.digest
+    hit = False
+
+    def lose_coverage():
+        nonlocal hit
+        hit = True
+
+    monkeypatch.setattr(recorder, "coverage_lost", lambda: hit)
+    monkeypatch.setattr(group.ranks[-1], "init_all_cuda_graphs", lose_coverage)
+    resp = mgr.commit(initial, files={MODEL: OLD.replace("+1", "+2")})
+    assert not resp.success and resp.error_code == "recovered_via_warm_restart"
+    assert tree.digest() == initial and group.restarts[-1]["reload_weights"]
+    assert RankStep.FAST_UNDO not in group.steps
+
+
+def test_publication_verification_failure_restores_disk(engine, monkeypatch):
+    tree, group, mgr = engine
+    base = mgr.digest
+    index = tree._index
+
+    def fail_after_write():
+        if tree.read(SAMPLER) != SAMPLE:
+            raise OSError("index unavailable after publication")
+        return index()
+
+    monkeypatch.setattr(tree, "_index", fail_after_write)
+    result = mgr.commit(base, files={SAMPLER: SAMPLE.replace("+1", "+4")})
+    assert not result.success and tree.read(SAMPLER) == SAMPLE
+    assert tree.active_digest() == mgr.digest == base and mgr.status().ready
+    assert mgr.restart().success
+
+
+def test_paused_generation_does_not_block_resume_and_warmup_cleanup():
+    from sglang.srt.live_update.host import HttpWorkerSupervisor
+
+    async def run():
+        tm = SimpleNamespace(
+            is_pause=True, rid_to_state={}, is_generation=True,
+            server_args=SimpleNamespace(skip_server_warmup=False),
+        )
+        admission = Admission(tm)
+        assert (await admission.execute(Phase.RESTART, None)).error_code == "busy"
+        assert admission.writer is None
+        tm.is_pause = False
+
+        async def warm(request):
+            request.rid = "warm"
+            tm.rid_to_state[request.rid] = object()
+            raise asyncio.CancelledError()
+            yield
+
+        tm.generate_request = warm
+        tm.rid_to_state["other"] = object()
+        with pytest.raises(asyncio.CancelledError):
+            await HttpWorkerSupervisor(tm, None, [])._warm()
+        assert set(tm.rid_to_state) == {"other"}
+
+    asyncio.run(run())
+
+
+def test_disk_reload_replaces_resolved_worker_source_only():
+    from sglang.srt.arg_groups.overrides import resolution_result
+    from sglang.srt.live_update.host import HttpWorkerSupervisor
+
+    args = SimpleNamespace(_resolved_overrides=[("start", {"model_path": "A"})])
+    tm = SimpleNamespace(
+        server_args=args, served_model_name="B", config_value=lambda _: "version-B"
+    )
+    handles = SimpleNamespace(server_args=args)
+    host = HttpWorkerSupervisor(tm, handles, [])
+    host.coordinator = SimpleNamespace(warm_restart=lambda **kw: None)
+    host.disk_source = ("B", "safetensors")
+    host.warm_restart(deadline_s=1)
+    assert resolution_result(args, "model_path") == "A"
+    assert resolution_result(handles.server_args, "model_path") == "B"
+    assert handles.disk_source == ("B", "safetensors", "version-B")
+
+
+def test_late_jit_undo_builds_only_new_dependent_variants(tmp_path, monkeypatch):
+    path = "kernels/jit/csrc/example.cuh"
+    tree = SourceTree(str(tmp_path / "pkg"))
+    tree.write({path: "new"})
+    view = tree.stage_for_plan({path: b"old"}, tree.digest())
+    adapter = cuda.CudaJitKernelAdapter()
+
+    def token(sid, dep):
+        m = cuda.JitManifest(
+            spec_id=sid, spec_json="{}", deps=((dep, "new"),),
+            digest="new", so_path="", binary_sha256="", exports=("run",),
+        )
+        return cuda.make_manifest_token(sid, cuda._write_manifest(tmp_path / sid, m))
+
+    original = (cuda.CUDA_JIT_INVENTORY_TOKEN, token("early", path))
+    unrelated = (*original, token("other", "kernels/jit/csrc/other.cuh"))
+    assert adapter.prepare(view, [path], unrelated, undo_inventory=original) == []
+
+    def compile_late(live, staged, artifacts, jobs, deadline_s):
+        assert [job.spec_id for job in jobs] == ["late"]
+        assert (staged / "csrc/example.cuh").read_bytes() == b"old"
+        raise RuntimeError("stop before native compilation")
+
+    monkeypatch.setattr(adapter, "_compile_batch", compile_late)
+    with pytest.raises(RuntimeError, match="stop before native compilation"):
+        adapter.prepare(
+            view, [path], (*unrelated, token("late", path)), undo_inventory=original,
+        )
+    with pytest.raises(RuntimeError, match="Incomplete CUDA JIT undo"):
+        adapter.prepare(view, [path], (), undo_inventory=original)
+
+
+def test_rmsnorm_rebuild_clears_derived_dispatch_only(monkeypatch):
+    from sglang.kernels.jit.utils.common import cache_once
+
+    value = [128]
+
+    @cache_once
+    def schedule():
+        return value[0]
+
+    @cache_once
+    def dispatch():
+        return schedule()
+
+    @cache_once
+    def unrelated():
+        return value[0]
+
+    module = ModuleType("sglang.kernels.ops.layernorm.norm")
+    module._schedule_rmsnorm = schedule
+    module.precompile_rmsnorm = dispatch
+    module._jit_rmsnorm_module = unrelated
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert dispatch() == unrelated() == 128
+    for threads in (160, 128):
+        value[0] = threads
+        stages.clear_sglang_lru_caches()
+        assert dispatch() == threads
+        assert unrelated() == 128

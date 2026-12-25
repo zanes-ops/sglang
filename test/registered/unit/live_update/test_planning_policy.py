@@ -1801,3 +1801,17 @@ def test_repeated_qualname_does_not_become_unique_again():
     change = diff_source(old, old.replace("return 3", "return 4"))
     assert change.structural and change.refused
     assert not change.changed
+
+
+@pytest.mark.parametrize("decorator", ["cache_once", "jit.cache_once", "memo"])
+def test_unmanaged_cache_once_blocks_python_helper_edit(tmp_path, decorator):
+    tree = SourceTree(str(tmp_path))
+    src = "def size(x): return x + 1\n"
+    user = (
+        "from sglang.kernels.jit.utils import cache_once as memo\n"
+        "from sglang.srt.layers.example import size\n"
+        f"@{decorator}\ndef configure(x): return size(x)\n"
+    )
+    tree.write({LAYER: src, MODEL: user})
+    p = plan([edit(LAYER, src)], [rank(LAYER + "::size", (Stage.FWD,))], tree, **FLAGS)
+    assert not p.live_eligible and any(d.code == "LU_DERIVED_STATE" for d in p.diagnostics)

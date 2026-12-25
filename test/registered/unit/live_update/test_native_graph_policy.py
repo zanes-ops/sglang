@@ -32,6 +32,7 @@ def sources(tmp_path):
         ACT,
         POLICY,
         RPC,
+        "srt/live_update/bootstrap.py",
         "srt/live_update/cuda_jit_adapter.py",
         "srt/live_update/graph_bridge.py",
         "srt/live_update/cuda_graph/registry.py",
@@ -104,6 +105,19 @@ def test_rpc_evidence_on_one_rank_invalidates_plan_and_undo(sources, evidence):
     observed = records(**evidence)
     assert not preview(sources, ACT, observed).live_eligible
     assert not undo_covered(p, {ACT: ""}, impact, observed, roster)
+
+
+@pytest.mark.parametrize("module", ["bootstrap", "cuda_jit_adapter"])
+def test_importing_a_policy_is_distinct_from_caching_its_result(sources, module):
+    path = f"srt/live_update/{module}.py"
+    imported = (
+        sources.read(path)
+        + "\nfrom sglang.srt.live_update.graph_op_policies import classify_cuda_jit_communication\n"
+    )
+    sources.write({path: imported})
+    assert preview(sources, ACT, records()).live_eligible
+    sources.write({path: imported + "cached = classify_cuda_jit_communication(None)\n"})
+    assert not preview(sources, ACT, records()).live_eligible
 
 
 def test_real_owners_not_hidden(sources):

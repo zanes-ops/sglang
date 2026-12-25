@@ -193,8 +193,13 @@ class HttpWorkerSupervisor:
             req = GenerateReqInput(
                 input_ids=[10, 11, 12], sampling_params={"max_new_tokens": 2, "temperature": 0}
             )
-            async for _ in self.tm.generate_request(req):
-                pass
+            try:
+                async for _ in self.tm.generate_request(req):
+                    pass
+            finally:
+                # A cancelled warmup's worker is torn down before it can reply.
+                # Only retire this internal request, never another client's state.
+                self.tm.rid_to_state.pop(req.rid, None)
             if not (await self.tm.flush_cache()).success:
                 raise RuntimeError("Worker warmup flush failed")
 

@@ -693,10 +693,11 @@ class LiveUpdateManager:
             if not undo_covered(old.plan, change.old, change.impact, records, change.roster):
                 raise _Failure("stale_history", "Undo no longer covers observed dependencies")
             paths = [p for p, family in old.plan.kernel_families if family == "cuda_jit"]
-            if paths:
+            inventory = _inventory(fresh)
+            if paths and inventory != old.loaded_kernels:
                 view = self.tree.stage_for_plan(_patch(change.new), self.digest)
                 late = self.adapters["cuda_jit"].prepare(
-                    view, paths, _inventory(fresh), deadline_s=_remaining(end),
+                    view, paths, inventory, deadline_s=_remaining(end),
                     undo_inventory=old.loaded_kernels,
                 )
                 view.verify_staged()

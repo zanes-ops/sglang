@@ -285,9 +285,7 @@ class RankUpdater:
             if plan.invalidate_graph_archive:
                 sc.invalidate_cuda_graph_archive()
         if tx.reversing:
-            self._undo(tx, step, epoch, reuse)
-            if builds:
-                self.adapters["cuda_jit"].restore_late(builds)
+            self._undo(tx, step, epoch, reuse, builds)
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(graph=graph, slots=plan.reset_slots)
@@ -305,7 +303,7 @@ class RankUpdater:
                 raise stages.WeightCorruptedError("Stash does not match active model")
         return self._verified(tx)
 
-    def _undo(self, tx, step, epoch, reuse):
+    def _undo(self, tx, step, epoch, reuse, late_builds):
         # On a rejected commit the inverse is in the open transaction.
         journal = tx if step == RankStep.FAST_UNDO else self._last
         if not journal or journal.plan != tx.plan or epoch and epoch != journal.id:
@@ -315,6 +313,8 @@ class RankUpdater:
                 raise RuntimeError("Missing graph undo receipt")
             journal.graph_edit.undo(self._scheduler.runner)
         journal.undo()
+        if late_builds:
+            self.adapters["cuda_jit"].restore_late(late_builds)
         tx.kernels.clear()  # undo verified the old bindings; the candidate is gone.
 
     def _retire_graphs(self, tx, epoch):
@@ -905,9 +905,9 @@ class LiveUpdateManager:
             for path, source in change.old.items():
                 self.launch_delta.setdefault(path, source)
             self._previous_kernels = self.loaded.copy()
-            self.loaded.update((b.name, b.digest) for b in u.kernel_builds)
             change.records = []
             self.previous = (change, self.weight, self.forward)
+        self.loaded.update((b.name, b.digest) for b in u.kernel_builds)
         self.digest, self.weight, self.forward = u.candidate_digest, u.weight_digest, u.forward_digest
 
     def _inverse(self, roster, records):

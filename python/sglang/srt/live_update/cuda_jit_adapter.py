@@ -263,8 +263,8 @@ class CudaJitKernelAdapter(KernelAdapter):
         complete, tokens = parse_manifest_tokens(active_kernels)
         if undo_inventory is not None:
             # The original journal covers builds active at prepare, not later specializations.
-            _, covered = parse_manifest_tokens(undo_inventory)
-            if not complete or not covered.keys() <= tokens.keys():
+            original_complete, covered = parse_manifest_tokens(undo_inventory)
+            if not (complete and original_complete and covered.keys() <= tokens.keys()):
                 raise RuntimeError("Incomplete CUDA JIT undo inventory")
             tokens = {sid: path for sid, path in tokens.items() if sid not in covered}
         changed_paths = set(changed_paths)

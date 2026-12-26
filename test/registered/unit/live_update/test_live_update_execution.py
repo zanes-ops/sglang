@@ -587,7 +587,10 @@ def test_replacement_peer_exit_during_scheduler_load():
 
 
 def test_every_rank_must_echo_the_confirmed_version_before_publication():
-    from sglang.srt.live_update.warm_restart import WarmRestartCoordinator, WarmRestartHandles
+    from sglang.srt.live_update.warm_restart import (
+        WarmRestartCoordinator,
+        WarmRestartHandles,
+    )
 
     ranks = [SimpleNamespace(pid=1), SimpleNamespace(pid=2)]
     group = SimpleNamespace(

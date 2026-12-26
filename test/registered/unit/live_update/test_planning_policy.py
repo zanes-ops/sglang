@@ -650,6 +650,78 @@ def test_http_retained_modules_cover_unobserved_and_imported_inputs(tmp_path, pa
         assert evaluate_apply_policy(p, allow_fallback=True).action == "external_cold_start"
 
 
+@pytest.mark.parametrize(
+    "path,old,new",
+    [
+        (
+            "srt/observability/req_time_stats.py",
+            "    queue_time: float = 0.0",
+            "    sampling_wait: Optional[float] = None\n    queue_time: float = 0.0",
+        ),
+        ("srt/beam_search/types.py", "    tokens: List[int]", "    tokens: List[str]"),
+        (
+            "srt/utils/weight_versions.py",
+            "    start: int\n    end: int",
+            "    end: int\n    start: int",
+        ),
+        (
+            "srt/model_executor/cuda_graph_config.py",
+            "max_bs: Optional[int] = None",
+            "max_bs: Optional[int] = 4",
+        ),
+    ],
+)
+def test_http_schema_survives_worker_replacement(tmp_path, path, old, new):
+    # Neither msgspec nor a generated dataclass initializer needs to have
+    # appeared in the HTTP trace. Use the actual IPC and startup imports.
+    owner = (
+        "srt/arg_groups/fields/exec_.py"
+        if path.endswith("cuda_graph_config.py")
+        else "srt/managers/io_struct.py"
+    )
+    tree = SourceTree(str(tmp_path))
+    src = (PKG / path).read_text()
+    tree.write({path: src, owner: (PKG / owner).read_text()})
+    after = src.replace(old, new, 1)
+    assert after != src
+    result = plan([edit(path, src, after)], [rank(), parent(owner, path)], tree, **FLAGS)
+    assert result.full_restart and "LU_PARENT_CONSUMER" in codes(result)
+    assert evaluate_apply_policy(result, allow_fallback=True).action == "external_cold_start"
+
+
+def test_nested_ipc_fields_do_not_promote_worker_methods(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    src = "class Base:\n    size: int = 1\n" + BODY.replace("Sampler:", "Sampler(Base):")
+    ipc = "srt/managers/io_struct.py"
+    tree.write(
+        {
+            SAMPLER: src,
+            LAYER: "from sglang.srt.layers.sampler import Sampler as S\nclass Box:\n    item: S",
+            ipc: "from sglang.srt.layers.example import Box\nclass Message:\n    payload: Box",
+        }
+    )
+    records = [rank(), parent(ipc, SAMPLER)]
+    field = edit(SAMPLER, src, src.replace("size: int = 1", "size: int = 2"))
+    assert plan([field], records, tree, **FLAGS).full_restart
+    method = plan([edit(SAMPLER, src)], records, tree, **FLAGS)
+    assert method.live_eligible and method.level == Level.RUNTIME
+
+
+def test_http_layout_follows_defaults_and_aliases_but_not_unrelated_classes(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    owner = "srt/managers/req_types.py"
+    src = (
+        "LIMIT = 8\nclass Config:\n    size: int = LIMIT\nConfigs = list[Config]\n"
+        "class Worker:\n    size: int = 32"
+    )
+    tree.write({LAYER: src, owner: "from sglang.srt.layers.example import Configs"})
+    records = [rank(), parent(owner, LAYER)]
+    for after in (src.replace("8", "4"), src.replace("list[Config]", "Config")):
+        assert plan([edit(LAYER, src, after)], records, tree, **FLAGS).full_restart
+    private = edit(LAYER, src, src.replace("32", "16"))
+    assert plan([private], records, tree, **FLAGS).level == Level.WARM_RESTART
+
+
 def test_instance_constructed_in_parent_protects_unobserved_methods(tmp_path):
     tree = SourceTree(str(tmp_path))
     src = "def policy(x): return x + 1"

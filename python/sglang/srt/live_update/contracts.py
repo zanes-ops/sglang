@@ -38,10 +38,15 @@ WORKER_REGIONS = {
     ),
     "srt/layers/linear.py": ("ColumnParallelLinear.", "RowParallelLinear.", "ReplicatedLinear."),
 }
+# HTTP keeps its IPC decoders and already-resolved arguments across restarts.
+_HTTP_ARGS = _srt("arg_groups/ server_args.py")
+_HTTP_MESSAGES = _srt("managers/io_struct.py managers/req_types.py")
+HTTP_SCHEMA_ROOTS = _HTTP_ARGS + _HTTP_MESSAGES
+
 # The HTTP process keeps these objects even when every scheduler is replaced.
 # Use the same boundary for an edit and for its imported dependencies.
-HTTP_ROOTS = _srt("""
-    entrypoints/ managers/tokenizer_ arg_groups/ server_args.py
+HTTP_ROOTS = _HTTP_ARGS + _srt("""
+    entrypoints/ managers/tokenizer_
     managers/pending_abort_table.py observability/request_logger.py
 """)
 RESTART_POLICY = MappingProxyType(
@@ -52,8 +57,9 @@ RESTART_POLICY = MappingProxyType(
             "kernels/ops/mm/",
             "kernels/aot/",
             *HTTP_ROOTS,
+            *_HTTP_MESSAGES,
             *_srt("""
-        live_update/ environ.py managers/io_struct.py managers/req_types.py
+        live_update/ environ.py
         managers/template_manager.py managers/multimodal_ managers/mm_utils.py
         managers/multi_tokenizer_mixin.py managers/disagg_service.py
         multimodal/ hf_transformers/ parser/ function_call/ connector/ ray/

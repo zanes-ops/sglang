@@ -537,6 +537,8 @@ class _Planner:
             return
         if not diff:
             return self.native(change, deps)
+        if diff.structural and deps.http_layout(path):
+            self.reject("LU_PARENT_CONSUMER", path, level=Level.FULL_RESTART)
         self._bindings(path, diff, owner, added_file)
         self.consumers(deps, deps.affected(path, diff.symbols), inactive=path in e.inactive)
         self._functions(path, diff)

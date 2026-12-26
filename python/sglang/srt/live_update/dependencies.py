@@ -7,7 +7,12 @@ import re
 from collections import Counter, defaultdict
 from functools import lru_cache
 
-from sglang.srt.live_update.contracts import WORKER_REGIONS, Ownership, ownership
+from sglang.srt.live_update.contracts import (
+    HTTP_SCHEMA_ROOTS,
+    WORKER_REGIONS,
+    Ownership,
+    ownership,
+)
 from sglang.srt.live_update.source_tree import (
     EDIT_CACHE_SIZE,
     NATIVE,
@@ -160,6 +165,8 @@ class _Facts:
         self.module_aliases = defaultdict(set)
         self.bindings = set()
         self.classes = set()
+        self.layouts = set()
+        self.field_users = defaultdict(set)
         self.moe_forwards = set()
         self.local_calls = set()
         self.cache_once = set()
@@ -232,7 +239,16 @@ class _Facts:
                 if any(_ref(b, "") in ("NamedTuple", "typing.NamedTuple") for b in n.bases):
                     self.tuples.add(n.name)
                 exprs = [*n.decorator_list, *n.keywords, *n.bases]
-                self.bindings.add((n.name, tuple(map(ast.dump, exprs))))
+                header = tuple(map(ast.dump, exprs))
+                self.bindings.add((n.name, header))
+                # The constructor and positional decoder may be generated.
+                # Preserve field order, including a reorder with unchanged names.
+                fields = [s for s in n.body if isinstance(s, (ast.AnnAssign, ast.Assign))]
+                self.layouts.add((n.name, header + tuple(map(ast.dump, fields))))
+                for field in (*n.bases, *fields):
+                    for item in _runtime(field):
+                        if isinstance(getattr(item, "ctx", None), ast.Load) and (ref := _ref(item, "")):
+                            self.field_users[ref].add(n.name)
                 for d in n.decorator_list:
                     if isinstance(d, ast.Call) and _ref(d.func, "") in _REGISTRY:
                         self.bindings.add(("register_model", ast.dump(d)))
@@ -270,6 +286,8 @@ class _Facts:
                     for src in {_ref(arg, prefix) for arg in _runtime(value)} - {None}:
                         for key in _references(src, local):
                             self.edges[key].add(prefix + target if owner == INIT else target)
+                            if owner == INIT and not prefix:  # Spans = list[Span]
+                                self.field_users[key].add(target)
 
     def _lookup(self, n, owner, local):
         obj, key = n.args[:2]
@@ -473,7 +491,18 @@ class Dependencies:
             and _launch_only(self.tree.read_bytes(path), name)
         )
 
-    def _exports(self, p, seeds, seen):
+    def http_layout(self, path):
+        """Follow schema references, not calls or ordinary method changes."""
+        changed = set()
+        for f in self.facts(path):
+            changed ^= f.layouts
+        # Type aliases and constants used as field defaults can change separately.
+        seeds = {name for name, _ in changed}
+        seeds.update(name for name in self.bindings(path) if "." not in name)
+        reached = self.consumers(path, seeds, layout=True)
+        return any(names and p.startswith(HTTP_SCHEMA_ROOTS) for p, names in reached.items())
+
+    def _exports(self, p, seeds, seen, layout):
         work = list(seeds - seen[p])
         if not work:
             return set()
@@ -485,22 +514,23 @@ class Dependencies:
                 continue
             seen[p].add(name)
             for f in facts:
-                work.extend(f.edges.get(name, ()))
+                edges = f.field_users if layout else f.edges
+                work.extend(edges.get(name, ()))
                 head = name.partition(".")[0]
-                if "." in name:
+                if "." in name and not layout:
                     work.extend(f.edges.get(name.rpartition(".")[0] + ".*", ()))
                 method = "." in name and (head in f.classes or any(k == head for k, _, _ in f.imports))
                 if name != INIT and ("." not in name or method):
                     exports.add(name)
         return exports
 
-    def consumers(self, path, names):
+    def consumers(self, path, names, *, layout=False):
         """Follow calls and re-exports. A changed method does not taint its class."""
         seen = defaultdict(set)
         todo = [(path, names)] if path else list(names.items())
         while todo:
             p, seeds = todo.pop()
-            exports = self._exports(p, seeds, seen)
+            exports = self._exports(p, seeds, seen, layout)
             if not exports:
                 continue
             module = _module(p)

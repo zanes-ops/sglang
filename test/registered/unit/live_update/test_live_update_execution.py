@@ -539,6 +539,121 @@ def test_request_id_isolates_late_rank_replies():
     asyncio.run(run())
 
 
+def test_replacement_exit_cancels_pending_warmup_and_does_not_reject_slow_worker():
+    from sglang.srt.live_update.host import HttpWorkerSupervisor
+
+    async def run():
+        alive = True
+        child = SimpleNamespace(pid=5, is_alive=lambda: alive)
+        group = SimpleNamespace(scheduler_procs=[child], detokenizer_procs=[])
+        tm = SimpleNamespace(event_loop=asyncio.get_running_loop(), _live_update_teardown_active=True)
+        host = HttpWorkerSupervisor(tm, SimpleNamespace(scheduler_result=group, generation=2), [])
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            return await host._exchange(SimpleNamespace(rid="probe"))
+
+        async def send(_):
+            pass
+
+        tm._async_dispatch_to_scheduler = send
+        await asyncio.to_thread(host._on_loop, asyncio.sleep(0.15), 5)
+        waiting = asyncio.create_task(asyncio.to_thread(host._on_loop, hang(), 5))
+        await started.wait()
+        alive = False
+        with pytest.raises(RuntimeError, match="exited"):
+            await asyncio.wait_for(waiting, 2)
+        assert not host.waiters
+
+    asyncio.run(run())
+
+
+def test_acknowledged_settings_and_intake_are_rebased_on_each_generation():
+    from sglang.srt.live_update.host import HttpWorkerSupervisor
+    from sglang.srt.managers.load_snapshot import PushedToRanks
+    from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+    async def run():
+        calls = []
+        accepted = True
+        state = {"max_running_requests_cap": 1}
+
+        async def apply(req):
+            calls.append(dict(req.server_args))
+            return [SimpleNamespace(updated=accepted)]
+
+        async def read():
+            return [dict(state)]
+
+        tm = SimpleNamespace(
+            auto_create_handle_loop=lambda: None,
+            server_args=SimpleNamespace(max_running_requests_cap=None),
+            is_generation=False,
+            get_internal_state=read,
+            set_internal_state_communicator=apply,
+        )
+        tm.set_internal_state = TokenizerControlMixin.set_internal_state.__get__(tm)
+        host = tm.live_update_transport = HttpWorkerSupervisor(tm, None, [])
+        req = SimpleNamespace(server_args={"max_running_requests_cap": 1, "one_shot": 1})
+        assert await tm.set_internal_state(req) == [True]
+        accepted = False
+        req.server_args = {"max_running_requests_cap": 6}
+        assert await tm.set_internal_state(req) == [False]
+        assert host.scheduler_settings == state
+        tm.pushed_to_ranks = tm.all_pushed_to_ranks = PushedToRanks(1)
+        accepted = True
+        for _ in range(2):
+            old = tm.pushed_to_ranks
+            await host._warm()
+            assert calls[-1] == state
+            assert tm.pushed_to_ranks is tm.all_pushed_to_ranks
+            assert tm.pushed_to_ranks is not old and tm.pushed_to_ranks.get(0) == (0, 0)
+        state["max_running_requests_cap"] = 2
+        with pytest.raises(RuntimeError, match="did not restore"):
+            await host._warm()
+        state["max_running_requests_cap"] = None
+        await tm.set_internal_state(SimpleNamespace(server_args=dict(state)))
+        await host._warm()
+        assert calls[-1] == state
+
+    asyncio.run(run())
+
+
+def test_cached_plans_and_geometry_reset_across_generations(monkeypatch):
+    import weakref
+
+    class Vision(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cache = {}
+
+        def clear_geometry_cache(self):
+            self.cache.clear()
+
+    owner = Vision()
+    plans, late, copies = {}, {}, {}
+    comm = SimpleNamespace(_eager_plan_cache=plans)
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=torch.nn.ModuleList([owner]))),
+        tp_group=SimpleNamespace(ca_comm=comm),
+    )
+    resets = stages.ResetRegistry()
+    stages.register_builtin_resets(resets, scheduler)
+    module = SimpleNamespace(_PLANS=copies)
+    monkeypatch.setitem(sys.modules, "sglang.kernels.ops.memory.small_field_copy", module)
+    group = torch.nn.Module()
+    group.ca_comm = SimpleNamespace(_eager_plan_cache=late)
+    parallel = SimpleNamespace(_groups={"new": weakref.ref(group)})
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", parallel)
+    for value in ("before", "candidate", "rollback"):
+        for cache in (plans, late, copies, owner.cache):
+            cache[1] = value
+        generation = resets.run_resets(graph=True)
+        resets.verify(generation)
+        assert not any((plans, late, copies, owner.cache))
+
+
 def test_metadata_capture_receives_key_and_reset_recovers(monkeypatch):
     from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 

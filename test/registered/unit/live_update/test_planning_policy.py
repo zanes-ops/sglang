@@ -632,6 +632,44 @@ def test_private_area_of_shared_module_can_restart_without_live_permission():
     ).full_restart
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["srt/managers/pending_abort_table.py", "srt/observability/request_logger.py"],
+)
+def test_http_retained_modules_cover_unobserved_and_imported_inputs(tmp_path, path):
+    tree = SourceTree(str(tmp_path))
+    src = "def policy(x): return x + 1"
+    owner = (
+        "from sglang.srt.layers.example import policy\n"
+        "class Retained:\n    def handle(self, x): return policy(x) + 1"
+    )
+    tree.write({LAYER: src, path: owner})
+    for change in (edit(path, owner), edit(LAYER, src)):
+        p = plan([change], [rank(), parent(path)], tree, **FLAGS)
+        assert p.full_restart and "LU_PARENT_CONSUMER" in codes(p)
+        assert evaluate_apply_policy(p, allow_fallback=True).action == "external_cold_start"
+
+
+def test_instance_constructed_in_parent_protects_unobserved_methods(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    src = "def policy(x): return x + 1"
+    owner = (
+        "from sglang.srt.layers.example import policy\n"
+        "class Held:\n    def __init__(self): pass\n"
+        "    def handle(self, x): return policy(x) + 1\n"
+        "class Other:\n    def handle(self, x): return x + 1"
+    )
+    tree.write({MODEL: owner, LAYER: src})
+    http = parent(MODEL, functions={MODEL + "::Held.__init__": {Stage.BOOT: ()}})
+    rec = rank(MODEL + "::Held.handle", (Stage.FWD,))
+    assert not build_capabilities([rec, http], **FLAGS).live_entries
+    for change in (edit(LAYER, src), edit(MODEL, owner, owner.replace("policy(x) + 1", "policy(x) + 2"))):
+        assert plan([change], [rec, http], tree, **FLAGS).full_restart
+    other = rank(MODEL + "::Other.handle", (Stage.FWD,))
+    change = edit(MODEL, owner, owner.replace("return x + 1", "return x + 2"))
+    assert plan([change], [other, http], tree, **FLAGS).live_eligible
+
+
 @pytest.mark.parametrize("path", [LAYER, SAMPLER])
 @pytest.mark.parametrize("stage", [Stage.BACKENDS, Stage.GRAPHS, Stage.FWD])
 def test_observed_compute_entry_and_conflicts(path, stage):

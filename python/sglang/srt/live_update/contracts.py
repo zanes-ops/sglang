@@ -38,6 +38,12 @@ WORKER_REGIONS = {
     ),
     "srt/layers/linear.py": ("ColumnParallelLinear.", "RowParallelLinear.", "ReplicatedLinear."),
 }
+# The HTTP process keeps these objects even when every scheduler is replaced.
+# Use the same boundary for an edit and for its imported dependencies.
+HTTP_ROOTS = _srt("""
+    entrypoints/ managers/tokenizer_ arg_groups/ server_args.py
+    managers/pending_abort_table.py observability/request_logger.py
+""")
 RESTART_POLICY = MappingProxyType(
     {
         Ownership.PARENT_OWNED: (
@@ -45,9 +51,9 @@ RESTART_POLICY = MappingProxyType(
             "launch_server.py",
             "kernels/ops/mm/",
             "kernels/aot/",
+            *HTTP_ROOTS,
             *_srt("""
-        entrypoints/ live_update/ arg_groups/ server_args.py environ.py
-        managers/tokenizer_ managers/io_struct.py managers/req_types.py
+        live_update/ environ.py managers/io_struct.py managers/req_types.py
         managers/template_manager.py managers/multimodal_ managers/mm_utils.py
         managers/multi_tokenizer_mixin.py managers/disagg_service.py
         multimodal/ hf_transformers/ parser/ function_call/ connector/ ray/
@@ -80,7 +86,7 @@ RESTART_POLICY = MappingProxyType(
         managers/min_free_slots_delayer.py managers/cache_controller.py
         managers/data_parallel_controller.py managers/hisparse_coordinator.py
         managers/lpm_opportunity.py managers/mm_schedule.py managers/overlap_utils.py
-        managers/pending_abort_table.py managers/req.py managers/shortest_prefill_load.py
+        managers/req.py managers/shortest_prefill_load.py
         managers/uniboost_gamma_ada.py managers/utils.py
         """),
         ),
@@ -90,7 +96,6 @@ RESTART_POLICY = MappingProxyType(
 )
 
 
-HTTP_ROOTS = _srt("entrypoints/ managers/tokenizer_ arg_groups/ server_args.py")
 STARTUP = (
     "state_policy.py",
     "kv_cache_configurator.py",

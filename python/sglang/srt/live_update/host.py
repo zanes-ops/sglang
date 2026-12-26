@@ -95,6 +95,7 @@ class HttpWorkerSupervisor:
         self.tm, self.handles, self.daemons = tokenizer, handles, daemons
         self.daemon_generation = 0
         self.disk_source = None
+        self.scheduler_settings = {}
         self.deadline = None
         self.waiters = {}
 
@@ -127,7 +128,23 @@ class HttpWorkerSupervisor:
         finally:
             self.waiters.pop(request.rid, None)
 
+    async def _watch_replacement(self, coro):
+        # SIGQUIT is suppressed while the old group retires. The new group
+        # must still be able to reply, including during its first generation.
+        task = asyncio.create_task(coro)
+        try:
+            while not task.done():
+                await asyncio.wait((task,), timeout=0.1)
+                self.expected_processes()
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def _on_loop(self, coro, timeout):
+        if getattr(self.tm, "_live_update_teardown_active", False):
+            coro = self._watch_replacement(coro)
         future = asyncio.run_coroutine_threadsafe(coro, self.tm.event_loop)
         try:
             return future.result(timeout=max(0.0, timeout))
@@ -187,7 +204,23 @@ class HttpWorkerSupervisor:
         return records
 
     async def _warm(self):
-        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.managers.io_struct import GenerateReqInput, SetInternalStateReq
+        from sglang.srt.managers.load_snapshot import PushedToRanks
+
+        # The single sender survived the restart. Pair it with this group's
+        # zero-based intake counters before sending even the warmup request.
+        if (sent := getattr(self.tm, "pushed_to_ranks", None)) is not None:
+            self.tm.pushed_to_ranks = self.tm.all_pushed_to_ranks = PushedToRanks(sent.num_dp_ranks)
+
+        # Reuse the scheduler's validators, including limits on the new pool.
+        if self.scheduler_settings:
+            settings = self.scheduler_settings.copy()
+            accepted = await self.tm.set_internal_state(SetInternalStateReq(server_args=settings))
+            if not accepted or not all(accepted):
+                raise RuntimeError("Replacement rejected scheduler settings")
+            states = await self.tm.get_internal_state()
+            if not states or any(not settings.items() <= state.items() for state in states):
+                raise RuntimeError("Replacement did not restore scheduler settings")
 
         if self.tm.is_generation and not self.tm.server_args.skip_server_warmup:
             req = GenerateReqInput(
@@ -204,28 +237,30 @@ class HttpWorkerSupervisor:
                 raise RuntimeError("Worker warmup flush failed")
 
     def warm_restart(self, *, deadline_s, **kwargs):
+        from copy import deepcopy
+
+        from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+
         self.deadline = time.monotonic() + deadline_s
+        version = self.tm.config_value("weight_version")
 
         def ready():
+            self.expected_processes()
             self._on_loop(self._warm(), self.deadline - time.monotonic())
             self.check_workers(self.deadline - time.monotonic())
 
+        # The version label can change independently of the checkpoint.
+        self.handles.weight_version = version
+        self.handles.server_args = self.tm.server_args
+        updates = {}
         if self.disk_source is not None:
-            from copy import deepcopy
-
-            from sglang.srt.arg_groups.overrides import declare_resolution
-
             path, fmt = self.disk_source
-            version = self.tm.config_value("weight_version")
-            # Keep the published HTTP configuration immutable. Children consume
-            # resolved declarations, even when the original CLI fields differ.
-            args = deepcopy(self.tm.server_args)
-            declare_resolution(
-                args, "live_update.disk", model_path=path, load_format=fmt,
-                served_model_name=self.tm.served_model_name, weight_version=version,
-            )
-            self.handles.server_args = args
+            updates.update(model_path=path, load_format=fmt, served_model_name=self.tm.served_model_name)
             self.handles.disk_source = (path, fmt, version)
+        if updates or version != resolution_result(self.tm.server_args, "weight_version"):
+            args = deepcopy(self.tm.server_args)
+            declare_resolution(args, "live_update.restart", weight_version=version, **updates)
+            self.handles.server_args = args
         self.coordinator.warm_restart(deadline=self.deadline, ready=ready, **kwargs)
 
     def refresh_daemons(self, digest, generation):
@@ -332,6 +367,8 @@ def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
         and graph.decode.backend in (Backend.FULL, Backend.DISABLED)
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
         and not get_observability().forward_hooks
+        # Independent vision graphs do not participate in text graph retirement.
+        and not (envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get() and tokenizer.model_config.is_multimodal)
     )
     disagg = get_disagg()
     manager = LiveUpdateManager(

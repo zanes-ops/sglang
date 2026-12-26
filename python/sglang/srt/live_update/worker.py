@@ -256,7 +256,9 @@ class SchedulerAdapter:
     def _detach(self):
         pool._teardown_borrow_pool()
         _reset_glue(self.runner.decode_cuda_graph_runner)
-        for name in (*_RUNNERS, "graph_shared_output"):
+        # The attention backend owns capture-sized tensors too. Transfer it
+        # with the spare slot, or release it with the rest of this generation.
+        for name in (*_RUNNERS, "graph_shared_output", "attn_backend", "eager_runner"):
             setattr(self.runner, name, None)
         self._pins = []
         self.graph_step = None
@@ -302,8 +304,6 @@ class SchedulerAdapter:
         self._retire("reset_graph_inputs")
         _dispose(vars(self.runner))
         self._detach()
-        if not evict_stash:
-            self.runner.attn_backend = self.runner.eager_runner = None
         stages.clear_sglang_lru_caches()
         _collect_retired_graphs()
 
@@ -353,9 +353,9 @@ class SchedulerAdapter:
         torch.cuda.synchronize()
 
     def init_all_cuda_graphs(self):
-        # Capture mutates attention metadata buffers. Preserve the old backend
-        # along with its runners, even for a GRAPHS-only edit.
-        if self._stash and self.runner.attn_backend is self._stash.runner["attn_backend"]:
+        # BACKENDS + GRAPHS has already installed a new backend. A GRAPHS-only
+        # recapture must also start with a fresh owner, with or without a spare.
+        if self.runner.attn_backend is None:
             self.init_all_attention_backends()
         from contextlib import nullcontext
 

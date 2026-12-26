@@ -273,6 +273,7 @@ class _Evidence:
         self.worker_files = sources
         self.worker_dirs = tuple(src for src in sources if src.endswith("/"))
         self.http_files = set()
+        self.http_classes = set()
         self.inactive = set()
         self.http_registered = set()
         self.errors = []
@@ -293,6 +294,12 @@ class _Evidence:
         if r.role == ProcessRole.HTTP:
             self.http_files.update(r.loaded_files)
             self.http_registered.update(k.partition("::")[0] for k in r.registered)
+            # An instance survives worker replacement even if its method
+            # has never run. A class definition or import alone is not enough.
+            for key in r.functions:
+                cls, dot, method = key.rpartition(".")
+                if dot and method in CONSTRUCTORS and "::" in cls:
+                    self.http_classes.add(cls)
 
         identity = (r.role, r.rank, r.pid, r.generation)
         if any(e[:2] == identity[:2] for e in roster):
@@ -347,7 +354,13 @@ class _Evidence:
         if path in self.inactive:
             parent = False
             ob.require(Level.WARM_RESTART)
-        if parent or key in consumers[ProcessRole.HTTP] or "BootstrapServer" in name:
+        if (
+            parent
+            or key in consumers[ProcessRole.HTTP]
+            or key.rpartition(".")[0] in self.http_classes
+            or key in self.http_classes
+            or "BootstrapServer" in name
+        ):
             ob.require(Level.FULL_RESTART)
             reasons.append("LU_PARENT_CONSUMER")
         init = name == INIT

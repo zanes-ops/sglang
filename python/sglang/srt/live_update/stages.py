@@ -250,6 +250,20 @@ def refresh_deepgemm_budget(min_free_bytes):
 
 
 def register_builtin_resets(resets, scheduler):
+    def clear_dispatch_plans():
+        # Include groups outside the two graph-capture groups (e.g. MoE TP).
+        # Look them up at the barrier so we neither pin nor miss late owners.
+        parallel = sys.modules.get("sglang.srt.distributed.parallel_state")
+        groups = [ref() for ref in getattr(parallel, "_groups", {}).values()]
+        groups.extend(getattr(scheduler, k, None) for k in ("tp_group", "attn_tp_group"))
+        for group in groups:
+            comm = getattr(group, "ca_comm", None)
+            if (cache := getattr(comm, "_eager_plan_cache", None)) is not None:
+                cache.clear()
+        copy = sys.modules.get("sglang.kernels.ops.memory.small_field_copy")
+        if copy is not None:
+            copy._PLANS.clear()
+
     def clear_budget():
         dsa = sys.modules.get("sglang.srt.layers.attention.dsa.dsa_indexer")
         cache = getattr(getattr(dsa, "Indexer", None), "_mqa_logits_budget_bytes", None)
@@ -274,11 +288,18 @@ def register_builtin_resets(resets, scheduler):
         if hasattr(runner, "_warm"):
             runner._warm = False
 
+    # Resolve module owners once. Reset on both forward and inverse edits,
+    # including graph restore, which skips the usual graph rebuild.
+    model = scheduler.tp_worker.model_runner.model
+    if hasattr(model, "modules"):
+        for i, module in enumerate(model.modules()):
+            if callable(clear := getattr(module, "clear_geometry_cache", None)):
+                resets.register_reset(f"vision_geometry:{i}", clear, graph_only=True)
+
     # The flag is memoized on the layer, outside nn.Module buffers and KV state.
     ds = sys.modules.get("sglang.srt.models.deepseek_v2")
     moe = getattr(ds, "DeepseekV2MoE", None)
     if moe is not None:
-        model = scheduler.tp_worker.model_runner.model
         owners = [m for m in model.modules() if isinstance(m, moe)]
         if owners and all("_moe_quant_once" in vars(m) for m in owners):
             resets.register_lazy(
@@ -288,6 +309,7 @@ def register_builtin_resets(resets, scheduler):
             )
 
     resets.register_reset("attention_budget", clear_budget)
+    resets.register_reset("dispatch_plans", clear_dispatch_plans)
     resets.register_reset("derived_graphs", reset, graph_only=True)
 
 

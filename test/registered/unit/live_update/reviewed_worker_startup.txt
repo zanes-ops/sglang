@@ -58,4 +58,4 @@ def init_model_worker(self):
     set_random_seed(self.random_seed)
     self.startup_available_gpu_memory_gb = get_available_gpu_memory(self.device, get_device().gpu_id, empty_cache=False)
     if get_parallel().tp_rank == 0:
-        logger.info(f'max_total_num_tokens={self.max_total_num_tokens}, chunked_prefill_size={get_schedule().chunked_prefill_size}, max_prefill_tokens={self.max_prefill_tokens}, max_running_requests={self.max_running_requests}, context_len={self.model_config.context_len}, {('available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem')}={self.startup_available_gpu_memory_gb:.2f} GB')
+        logger.info(f"max_total_num_tokens={self.max_total_num_tokens}, chunked_prefill_size={get_schedule().chunked_prefill_size}, max_prefill_tokens={self.max_prefill_tokens}, max_running_requests={self.max_running_requests}, context_len={self.model_config.context_len}, {('available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem')}={self.startup_available_gpu_memory_gb:.2f} GB")

@@ -42,6 +42,10 @@ def _ipc_routes(root):
 
 def _assert_reviewed(name, actual, reason):
     expected = Path(__file__).with_name(name).read_text(encoding="utf-8")
+    if isinstance(actual, ast.AST):
+        # Python patch releases can format the same f-string differently.
+        expected = ast.unparse(ast.parse(expected))
+        actual = ast.unparse(actual)
     diff = difflib.unified_diff(
         expected.splitlines(), actual.splitlines(), "reviewed", "current", lineterm=""
     )
@@ -60,7 +64,7 @@ class TestLiveUpdateStageMarkers(CustomTestCase):
         method = stage_checks._collect_qualnames(ast.parse(source))[name]
         _assert_reviewed(
             "reviewed_worker_startup.txt",
-            ast.unparse(method),
+            method,
             f"{path}::{name} changed. Check recapture, rollback and persistent state.",
         )
 

@@ -239,7 +239,10 @@ class HttpWorkerSupervisor:
     def warm_restart(self, *, deadline_s, **kwargs):
         from copy import deepcopy
 
-        from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+        from sglang.srt.arg_groups.overrides import (
+            declare_resolution,
+            resolution_result,
+        )
 
         self.deadline = time.monotonic() + deadline_s
         version = self.tm.config_value("weight_version")
@@ -261,7 +264,9 @@ class HttpWorkerSupervisor:
             args = deepcopy(self.tm.server_args)
             declare_resolution(args, "live_update.restart", weight_version=version, **updates)
             self.handles.server_args = args
-        self.coordinator.warm_restart(deadline=self.deadline, ready=ready, **kwargs)
+        self.coordinator.warm_restart(
+            deadline=self.deadline, ready=ready, check_alive=self.expected_processes, **kwargs
+        )
 
     def refresh_daemons(self, digest, generation):
         from sglang.srt.entrypoints.engine import Engine

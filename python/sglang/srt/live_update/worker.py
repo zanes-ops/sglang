@@ -355,7 +355,7 @@ class SchedulerAdapter:
     def init_all_cuda_graphs(self):
         # BACKENDS + GRAPHS has already installed a new backend. A GRAPHS-only
         # recapture must also start with a fresh owner, with or without a spare.
-        if self.runner.attn_backend is None:
+        if getattr(self.runner, "attn_backend", ...) is None:
             self.init_all_attention_backends()
         from contextlib import nullcontext
 

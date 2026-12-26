@@ -569,6 +569,49 @@ def test_replacement_exit_cancels_pending_warmup_and_does_not_reject_slow_worker
     asyncio.run(run())
 
 
+def test_replacement_peer_exit_during_scheduler_load():
+    from sglang.srt.entrypoints.engine import _wait_for_scheduler_ready
+
+    polls = []
+
+    def check_alive():
+        if polls:
+            raise RuntimeError("detokenizer exited")
+
+    pipe = SimpleNamespace(poll=lambda timeout: polls.append(timeout))
+    with pytest.raises(RuntimeError, match="detokenizer exited"):
+        _wait_for_scheduler_ready(
+            [pipe], [SimpleNamespace(is_alive=lambda: True)], check_alive=check_alive
+        )
+    assert len(polls) == 1
+
+
+def test_every_rank_must_echo_the_confirmed_version_before_publication():
+    from sglang.srt.live_update.warm_restart import WarmRestartCoordinator, WarmRestartHandles
+
+    ranks = [SimpleNamespace(pid=1), SimpleNamespace(pid=2)]
+    group = SimpleNamespace(
+        scheduler_infos=[
+            {"live_weight_source": ("model", "auto", version), "max_req_input_len": 9}
+            for version in ("new", "old")
+        ],
+        all_child_pids=[],
+        wait_for_ready=lambda: None,
+    )
+    h = WarmRestartHandles(None, lambda *_: (None, None), None, None, group, weight_version="new")
+    coordinator = WarmRestartCoordinator(
+        h,
+        port_args_factory=lambda _: None,
+        launch_schedulers_fn=lambda *_: (group, ranks),
+        launch_detokenizers_fn=lambda **_: ([], []),
+        watchdog_factory=None,
+        set_global_state_fn=None,
+        server_up_status=None,
+    )
+    with pytest.raises(RuntimeError, match="weight source and version"):
+        coordinator._spawn(None)
+
+
 def test_acknowledged_settings_and_intake_are_rebased_on_each_generation():
     from sglang.srt.live_update.host import HttpWorkerSupervisor
     from sglang.srt.managers.load_snapshot import PushedToRanks
@@ -652,6 +695,40 @@ def test_cached_plans_and_geometry_reset_across_generations(monkeypatch):
         generation = resets.run_resets(graph=True)
         resets.verify(generation)
         assert not any((plans, late, copies, owner.cache))
+
+
+def test_repeated_recapture_without_spare_replaces_backend_once(monkeypatch):
+    from sglang.srt.live_update import worker
+
+    runner = SimpleNamespace(
+        attn_backend=object(), eager_runner=None, decode_cuda_graph_runner=None
+    )
+    owners = [runner.attn_backend]
+
+    def create():
+        runner.attn_backend = object()
+        owners.append(runner.attn_backend)
+
+    def capture():
+        assert runner.attn_backend is owners[-1]
+
+    adapter = worker.SchedulerAdapter(
+        SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            init_all_attention_backends=create,
+            init_all_cuda_graphs=capture,
+        )
+    )
+    monkeypatch.setattr(worker.pool, "_teardown_borrow_pool", lambda: None)
+    monkeypatch.setattr(worker, "_bind_pool", lambda _: None)
+    monkeypatch.setattr(adapter, "_prewarm", lambda: None)
+    for i in range(1, 5):
+        adapter._detach()
+        assert runner.attn_backend is None
+        if i % 2 == 0:
+            adapter.init_all_attention_backends()
+        adapter.init_all_cuda_graphs()
+        assert len(owners) == i + 1 and owners[-1] is not owners[-2]
 
 
 def test_metadata_capture_receives_key_and_reset_recovers(monkeypatch):

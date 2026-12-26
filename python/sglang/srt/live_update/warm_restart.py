@@ -98,7 +98,7 @@ class WarmRestartCoordinator:
         pids.extend(p.pid for p in (*group.scheduler_procs, *getattr(group, "detokenizer_procs", ())))
         return terminate_worker_group_simultaneously(pids, kill_fn=self.kill, reap_fn=self.reap)
 
-    def _spawn(self, deadline):
+    def _spawn(self, deadline, check_alive=None):
         h = self.group
         args = h.server_args
         ports = self.ports(args)
@@ -110,7 +110,10 @@ class WarmRestartCoordinator:
         group.detokenizer_procs = list(detok)
         group.all_child_pids.extend(p.pid for p in detok)
         tm, template = h.init_tokenizer_manager_fn(args, ports)
-        group.wait_for_ready(**({"deadline": deadline} if deadline else {}))
+        wait = {"deadline": deadline} if deadline is not None else {}
+        if check_alive is not None:
+            wait["check_alive"] = check_alive
+        group.wait_for_ready(**wait)
         if h.weight_version is not None or h.disk_source is not None:
             sources = [r.get("live_weight_source") for r in group.scheduler_infos]
             if not sources or len(sources) != len(schedulers) or any(
@@ -141,6 +144,7 @@ class WarmRestartCoordinator:
         invalidate_graph_archive,
         deadline=None,
         ready=None,
+        check_alive=None,
     ):
         h = self.group
         tracker = replace(h.weight_tracker)
@@ -161,7 +165,7 @@ class WarmRestartCoordinator:
                 h.weight_tracker.available = False
                 self.refresh(weight_digest, gen)
                 h.weight_tracker = tracker
-            self._spawn(deadline)
+            self._spawn(deadline, check_alive)
             if ready:
                 ready()
         except BaseException:

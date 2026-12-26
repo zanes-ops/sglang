@@ -202,7 +202,7 @@ class SchedulerInitResult:
 
     scheduler_infos: List[Dict[str, Any]]
     all_child_pids: List[int] = dataclasses.field(default_factory=list)
-    wait_for_ready: Callable[[], None] = lambda: None
+    wait_for_ready: Callable[..., None] = lambda: None
     block_until_scheduler_exits: Callable[[], None] = lambda: None
     engine_info_bootstrap_server: Optional[Any] = None
     # Rust-server mode only: a KV bootstrap server the Rust server cannot serve.
@@ -1040,9 +1040,9 @@ class Engine(EngineScoreMixin, EngineBase):
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
 
-        def wait_for_ready(deadline: float | None = None):
+        def wait_for_ready(deadline: float | None = None, *, check_alive=None):
             infos = _wait_for_scheduler_ready(
-                scheduler_pipe_readers, scheduler_procs, deadline=deadline
+                scheduler_pipe_readers, scheduler_procs, deadline=deadline, check_alive=check_alive
             )
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
@@ -2216,6 +2216,8 @@ def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
     deadline: float | None = None,
+    *,
+    check_alive: Callable[[], object] | None = None,
 ) -> List[Dict]:
     """Wait for the model to finish loading and return scheduler infos.
 
@@ -2226,6 +2228,10 @@ def _wait_for_scheduler_ready(
     for i in range(len(scheduler_pipe_readers)):
         while True:
             poll_timeout = 5.0
+            if check_alive is not None:
+                # A replacement detokenizer or weight daemon can fail before
+                # a scheduler finishes loading. Neither writes to this pipe.
+                check_alive()
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:

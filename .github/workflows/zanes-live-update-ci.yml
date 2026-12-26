@@ -36,7 +36,22 @@ jobs:
           enable-cache: "false"
       - name: Install SGLang test dependencies
         run: uv pip install --no-cache -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
-      - name: Check startup and IPC routes
-        run: python test/registered/unit/live_update/test_live_update_stage_markers.py -v
-      - name: Check IPC records and startup configuration
-        run: python test/registered/unit/live_update/test_http_schema_coverage.py -v
+      - name: Verify startup, IPC routes, schemas and configuration
+        run: |
+          python -m pytest -q --tb=short --junitxml=live-update.xml \
+            test/registered/unit/live_update/test_live_update_stage_markers.py \
+            test/registered/unit/live_update/test_http_schema_coverage.py
+          python - <<'PYTHON'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("live-update.xml").findall(".//testcase")
+          checked = {case.attrib["name"] for case in cases if case.find("skipped") is None}
+          required = {
+              "test_stage_markers_match_source_tree",
+              "test_worker_startup_matches_replay_contract",
+              "test_ipc_registrations_and_auxiliary_socket",
+              "test_registered_records_require_external_restart",
+          }
+          if missing := required - checked:
+              raise SystemExit(f"Missing compatibility checks: {sorted(missing)}")
+          print(f"All {len(required)} required checks ran.")
+          PYTHON

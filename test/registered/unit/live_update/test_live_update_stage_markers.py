@@ -26,16 +26,17 @@ def _ipc_routes(root):
         if not _ROUTE.search(source):
             continue
         tree = ast.parse(source)
+        # Keep the callee and the channel wiring, not unrelated port options.
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                # Isolate socket wiring from unrelated constructor arguments.
-                for kw in node.keywords:
-                    if _ROUTE.search(kw.arg or ""):
-                        yield f"{path.relative_to(root)} {ast.unparse(kw)}"
-        for line in ast.unparse(tree).splitlines():
-            if _ROUTE.search(line) and not re.search(
-                r"(metrics_ipc_name|send_metrics_from_scheduler)=", line
+            if isinstance(node, ast.Call) and any(
+                kw.arg in {"metrics_ipc_name", "send_metrics_from_scheduler"}
+                for kw in node.keywords
             ):
+                node.keywords = [
+                    kw for kw in node.keywords if _ROUTE.search(ast.unparse(kw))
+                ]
+        for line in ast.unparse(tree).splitlines():
+            if _ROUTE.search(line):
                 yield f"{path.relative_to(root)} {line.strip()}"
 
 

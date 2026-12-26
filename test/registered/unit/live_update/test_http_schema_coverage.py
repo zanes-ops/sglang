@@ -81,16 +81,22 @@ class TestHttpSchemaCoverage(CustomTestCase):
             *io_struct._WRAPPER_RECORD_TYPES,
         ]
         ipc = set(_records(inputs))
-        config = set(_records(server_args.ServerArgs._NAMESPACES))
+        namespaces = server_args.ServerArgs._NAMESPACES
+        config = set(_records(namespaces))
         retained = ipc | config
         # Exercise optional registrations even in a fresh test interpreter.
         # Only the separately checked metrics socket may use worker restart.
         registered = set(io_struct._all_types) - set(io_struct._primitive_types)
         extensions = set(_records(registered)) - retained
         self.assertIn(KvMetrics, registered)
+        unknown = (
+            (registered - retained - extensions)
+            | (set(inputs) - ipc)
+            | (set(namespaces) - config)
+        )
         self.assertFalse(
-            unknown := registered - retained - extensions,
-            f"Unclassified IPC types: {unknown!r}. Identify their receiver and restart scope.",
+            unknown,
+            f"Unclassified IPC or argument records: {unknown!r}. Identify their owner and restart scope.",
         )
         self.assertIn(io_struct.BaseReq, ipc)
         self.assertTrue(config, "Missing startup configuration records")

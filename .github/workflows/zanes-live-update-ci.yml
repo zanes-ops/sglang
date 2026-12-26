@@ -1,0 +1,42 @@
+name: Live Update compatibility (fork)
+
+on:
+  push:
+    branches: [zanes/live-update-ci]
+  pull_request:
+    branches: [zanes/live-update-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-update-fork-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compatibility:
+    if: github.repository == 'zanes-ops/sglang'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SGLANG_IS_IN_CI: "true"
+      SGLANG_ENABLE_ASYNC_ASSERT: "true"
+      SGLANG_BUILD_RUST_EXTS: none
+      UV_SYSTEM_PYTHON: "1"
+      USE_VENV: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: "false"
+      - name: Install SGLang test dependencies
+        run: uv pip install --no-cache -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
+      - name: Check startup and IPC routes
+        run: python test/registered/unit/live_update/test_live_update_stage_markers.py -v
+      - name: Check IPC records and startup configuration
+        run: python test/registered/unit/live_update/test_http_schema_coverage.py -v

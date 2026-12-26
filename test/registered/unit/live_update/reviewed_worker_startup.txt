@@ -1,0 +1,61 @@
+def init_model_worker(self):
+    self.init_tp_model_worker()
+    if get_model().is_startup_weight_load_overlap:
+        self.tp_worker.start_startup_weight_load()
+    self.maybe_init_draft_worker()
+    tic = time.perf_counter()
+    self.init_memory_pools()
+    self.kv_cache_allocation_time = time.perf_counter() - tic
+    if self.enable_unified_memory:
+        self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
+    if live_update_enabled_of(get_exec().features) and get_exec().features.enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get():
+        get_resources().graph_tms_slot = 0
+    self.init_all_attention_backends()
+    self.init_all_cuda_graphs()
+    model_runner = self.tp_worker.model_runner
+    if model_runner.token_to_kv_pool.post_capture_active:
+        kv_cache_builder.prepare_hicache_staging(tp_worker=self.tp_worker, draft_plan=self.draft_worker.hicache_draft_plan if self.draft_worker is not None else None)
+    self.init_streams(model_runner)
+    device_module = torch.get_device_module(model_runner.device)
+    with device_module.stream(self.forward_stream):
+        prewarm_graph_pool_borrow()
+        if self.draft_worker is None:
+            model_runner.prewarm_sampling()
+        else:
+            self.draft_worker.prewarm_sampling()
+        if model_runner.token_to_kv_pool.post_capture_active:
+            measure_post_capture_transient(self)
+    if model_runner.token_to_kv_pool.post_capture_active:
+        tic = time.perf_counter()
+        model_runner.post_capture_resize_kv_pool(draft_runners=self.draft_worker._draft_model_runners() if self.draft_worker is not None else ())
+        self.kv_cache_allocation_time += time.perf_counter() - tic
+    kv_cache_builder.agree_on_stage_request_capacity(tp_worker=self.tp_worker)
+    if get_model().is_startup_weight_load_overlap:
+        self.tp_worker.finalize_startup_weight_load()
+    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import refresh_deep_gemm_layout_memory_budget
+    refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
+    if get_exec().moe.elastic_ep_backend is not None and get_exec().moe.ep_join_mode == 'recover' and (not get_exec().moe.is_ep_offset_joiner):
+        model_runner.post_capture_elastic_ep_recover()
+    if self.spec_algorithm.is_none() or self.draft_worker is None:
+        self.model_worker = self.tp_worker
+    else:
+        self.model_worker = self.draft_worker
+    self.max_total_num_tokens, self.max_prefill_tokens, self.max_running_requests, self.max_queued_requests, self.max_req_len, self.max_req_input_len, self.random_seed, self.device, _, _, _, _ = self.tp_worker.get_worker_info()
+    if not get_parallel().pp_max_micro_batch_size:
+        get_context().override('scheduler.pp_max_micro_batch_size_default', pp_max_micro_batch_size=max(self.max_running_requests // get_parallel().pp_size, 1))
+    self.init_min_free_slots_delayer()
+    self.tp_group = get_parallel().tp_group
+    self.tp_cpu_group = self.tp_group.cpu_group
+    self.attn_tp_group = get_parallel().attn_tp_group
+    self.attn_tp_cpu_group = self.attn_tp_group.cpu_group
+    self.attn_cp_group = get_parallel().attn_cp_group
+    self.attn_cp_cpu_group = self.attn_cp_group.cpu_group
+    self.pp_group = get_parallel().pp_group
+    self.world_group = get_parallel().world_group
+    self.dp_tp_group = get_dp_tp_group()
+    self.dp_tp_cpu_group = self.dp_tp_group.cpu_group
+    self.pad_input_ids_func = self.tp_worker.get_pad_input_ids_func()
+    set_random_seed(self.random_seed)
+    self.startup_available_gpu_memory_gb = get_available_gpu_memory(self.device, get_device().gpu_id, empty_cache=False)
+    if get_parallel().tp_rank == 0:
+        logger.info(f'max_total_num_tokens={self.max_total_num_tokens}, chunked_prefill_size={get_schedule().chunked_prefill_size}, max_prefill_tokens={self.max_prefill_tokens}, max_running_requests={self.max_running_requests}, context_len={self.model_config.context_len}, {('available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem')}={self.startup_available_gpu_memory_gb:.2f} GB')

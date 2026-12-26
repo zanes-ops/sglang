@@ -5,7 +5,6 @@ import dataclasses
 import inspect
 import tempfile
 import unittest
-import warnings
 from pathlib import Path
 from typing import Annotated, get_args, get_origin, get_type_hints
 
@@ -66,6 +65,9 @@ class TestHttpSchemaCoverage(CustomTestCase):
     def test_registered_records_require_external_restart(self):
         from sglang.srt import server_args
         from sglang.srt.managers import io_struct
+        from sglang.srt.managers.scheduler_components.kv_events_publisher import (
+            KvMetrics,
+        )
 
         root = Path(inspect.getfile(SourceTree)).resolve().parents[2]
         for owner in (io_struct.BaseReq, server_args):
@@ -81,9 +83,15 @@ class TestHttpSchemaCoverage(CustomTestCase):
         ipc = set(_records(inputs))
         config = set(_records(server_args.ServerArgs._NAMESPACES))
         retained = ipc | config
-        # The shared codec also serves auxiliary sockets. Registration alone
-        # cannot prove that HTTP receives this payload (e.g. metrics).
-        extensions = set(_records(io_struct._all_types)) - retained
+        # Exercise optional registrations even in a fresh test interpreter.
+        # Only the separately checked metrics socket may use worker restart.
+        registered = set(io_struct._all_types) - set(io_struct._primitive_types)
+        extensions = set(_records(registered)) - retained
+        self.assertIn(KvMetrics, registered)
+        self.assertFalse(
+            unknown := registered - retained - extensions,
+            f"Unclassified IPC types: {unknown!r}. Identify their receiver and restart scope.",
+        )
         self.assertIn(io_struct.BaseReq, ipc)
         self.assertTrue(config, "Missing startup configuration records")
         records = [
@@ -107,18 +115,17 @@ class TestHttpSchemaCoverage(CustomTestCase):
                     change = FileChange(path=path, old=old, new=new)
                     result = plan([change], records, tree)
                     decision = evaluate_apply_policy(result, allow_fallback=True)
-                    if cls in extensions and decision.action != "external_cold_start":
-                        warnings.warn(
-                            f"Review IPC receiver of {path}::{cls.__qualname__} "
-                            f"before allowing {decision.action}",
-                            stacklevel=2,
-                        )
-                        continue
-                    self.assertEqual(
+                    actions = {"external_cold_start"}
+                    if cls is KvMetrics and cls in extensions:
+                        actions.add("restart")
+                    self.assertIn(
                         decision.action,
-                        "external_cold_start",
-                        f"HTTP retains {path}::{cls.__qualname__}",
+                        actions,
+                        f"Unsafe restart scope for {path}::{cls.__qualname__}. "
+                        "Protect the HTTP schema or verify the separate receiver.",
                     )
+                    if decision.action == "external_cold_start":
+                        self.assertFalse(decision.allowed)
             print(
                 f"IPC {len(ipc)}, config {len(config)}, extensions {len(extensions)}, "
                 f"external record probes {tested}"

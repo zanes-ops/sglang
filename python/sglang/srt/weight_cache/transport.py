@@ -749,5 +749,20 @@ def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBac
     if name in (None, "", TORCH_IPC_BACKEND):
         return TorchIpcTransportBackend()
     if name == VMM_FD_BACKEND:
+        # Enforce hardware read-only CUDA VMM imports when Live Update is active
+        # so an erroneous live edit cannot silently corrupt shared daemon weights.
+        read_only = False
+        try:
+            from sglang.srt.runtime_context import live_update_enabled_of
+
+            read_only = bool(
+                live_update_enabled_of(getattr(get_exec(), "features", None))
+            )
+        except Exception:  # noqa: BLE001 - runtime context may be unpublished in unit tests
+            read_only = False
+        if read_only:
+            return VmmFdTransportBackend(
+                storage=VmmWeightStorage(read_only_cuda_imports=True)
+            )
         return VmmFdTransportBackend()
     raise RuntimeError(f"Unknown weight cache transport backend {name!r}")

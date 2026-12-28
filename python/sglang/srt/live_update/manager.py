@@ -72,7 +72,6 @@ class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
     tx_id: str
     base_digest: str
     candidate_digest: str
-    weight_digest: str
     forward_digest: str
     plan: Plan
     loaded_kernels: tuple[str, ...] = ()
@@ -95,7 +94,6 @@ class LiveUpdateStatus(msgspec.Struct, frozen=True, kw_only=True):
     enabled: bool = True
     ready: bool = True
     state: EngineState = EngineState.SERVING
-    weight_digest: str = ""
     forward_digest: str = ""
     # Live updates since the ranks started; 0 means they run as after a cold start.
     updates: int = 0
@@ -129,7 +127,6 @@ class WorkerSupervisor(Protocol):
     def warm_restart(
         self,
         tree_digest: str,
-        weight_digest: str,
         forward_digest: str,
         reload_weights: bool,
         invalidate_graph_archive: bool,

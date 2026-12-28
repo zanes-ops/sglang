@@ -1,0 +1,20 @@
+{
+  "prompts": [
+    "Loading dock procedures for shift supervisors\nUse the arrivals board to assign a bay before each truck reaches the gate. Confirm the booking number and the carrier name against the daily manifest. For a late arrival, ask the dispatch desk to find the next available bay. Direct drivers to the designated waiting area while a bay is occupied.\nAt the start of a shift, walk the marked pedestrian route and check that all crossing points are clear. Report blocked lanes to the floor lead. The receiving team records the pallet count and checks each label against the purchase order. Set aside shipments with torn wrapping or missing labels and photograph the affected cartons before requesting a replacement.\nBefore handing over to the next shift, enter unresolved delivery issues in the shared log. Include the order number, the name of the carrier, and the last action taken. Return spare handheld scanners to the charging rack. The incoming supervisor reviews the log and assigns follow-up work.\n\nYou are revising a short handbook for a multilingual operations team. Keep the response concise and use plain text without markup. The loading dock opens at nine and closes at five. When does the loading dock open? Answer in one sentence:",
+    "Loading dock procedures for shift supervisors\nUse the arrivals board to assign a bay before each truck reaches the gate. Confirm the booking number and the carrier name against the daily manifest. For a late arrival, ask the dispatch desk to find the next available bay. Direct drivers to the designated waiting area while a bay is occupied.\nAt the start of a shift, walk the marked pedestrian route and check that all crossing points are clear. Report blocked lanes to the floor lead. The receiving team records the pallet count and checks each label against the purchase order. Set aside shipments with torn wrapping or missing labels and photograph the affected cartons before requesting a replacement.\nBefore handing over to the next shift, enter unresolved delivery issues in the shared log. Include the order number, the name of the carrier, and the last action taken. Return spare handheld scanners to the charging rack. The incoming supervisor reviews the log and assigns follow-up work.\n\nYou are revising a short handbook for a multilingual operations team. Keep the response concise and use plain text without markup. The loading dock opens at nine and closes at five. When does the loading dock open? Answer in one sentence:",
+    "请用一句话概括以下说明，不要给出推理过程。上午九点开门，下午五点关门。"
+  ],
+  "plain": "Finish the product label with a short storage instruction. Store in a",
+  "max_new_tokens": 8,
+  "scores": [
+    151667,
+    151668,
+    198
+  ],
+  "profile": {
+    "S2": 512,
+    "S3": 256,
+    "S4": 512
+  },
+  "hash": "b5c7b79a3be690a4f319decefd8e3d437c2b2de84056a8bedc84333c139dbad5"
+}

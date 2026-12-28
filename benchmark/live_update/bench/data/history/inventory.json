@@ -1,0 +1,21 @@
+{
+  "archive_sha256": "e5e79bb2f6b94ff1f063e8767d1859f48faaca9da145c8078083227b9a143b0c",
+  "release": "3d80e49b30d2a4352a0763614b1fc68e310d2dc9",
+  "tracks": 36,
+  "states": 205,
+  "commits": 169,
+  "package_edits": 146,
+  "files": 432,
+  "verified_native_objects": 14782,
+  "all_verified_objects": 15099,
+  "full_tracks": 3,
+  "port_status": {
+    "base": 36,
+    "conflict": 33,
+    "non_package": 23,
+    "blocked_by_parent": 103,
+    "context": 8,
+    "exact": 2
+  },
+  "activation": "not_measured"
+}

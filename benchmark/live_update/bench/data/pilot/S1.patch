@@ -1,0 +1,15 @@
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -5252,6 +5252,12 @@
+         meta_info["input_token_logprobs"] = state.input_token_logprobs
+         meta_info["output_token_logprobs"] = state.output_token_logprobs
+         meta_info["output_token_logprobs_length"] = len(state.output_token_logprobs)
++        # A completed response can be compared with completions of other lengths.
++        if finished and state.output_token_logprobs:
++            total = 0.0
++            for token_info in state.output_token_logprobs:
++                total += token_info[0]
++            meta_info["output_mean_logprob"] = total / len(state.output_token_logprobs)
+
+         # 2. Handle top logprobs
+         if top_logprobs_num > 0:

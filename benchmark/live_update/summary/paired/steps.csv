@@ -1,0 +1,41 @@
+﻿order,job,lane,step,action,level,graph,request_ready,to_test,proof_overhead,cumulative,kernel_block,rank0,rank1,same_state_positions,same_state_max_abs,prefix_difference_position,prefix_first,prefix_cached
+forward,3899510,cold,S0,initial,,,119.86943,120.00779,0.0075,0,,,,0,0,6,1447,510
+forward,3899510,cold,S1,cold_restart,,,60.7164,60.85605,0.00755,60.85605,,,,0,0,6,1447,510
+forward,3899510,cold,S2,cold_restart,,,60.86241,60.9972,0.26398,121.85325,512,8,8,0,0,6,1447,510
+forward,3899510,cold,S3,cold_restart,,,65.61444,65.74622,0.25754,187.59947,256,8,8,0,0,6,1447,510
+forward,3899510,cold,S4,cold_restart,,,60.66405,60.80338,0.26006,248.40285,512,8,8,0,0,6,1447,510
+forward,3899510,warm,S0,initial,,,126.67458,126.80609,0.0343,0,,,,32,0,6,1447,510
+forward,3899510,warm,S1,restart,Runtime,restart,34.34366,34.47769,0.04747,34.47769,,,,32,0,6,1447,510
+forward,3899510,warm,S2,restart,Model Forward,restart,33.49257,33.62286,0.298,68.10055,512,8,8,40,0,6,1447,510
+forward,3899510,warm,S3,restart,Model Forward,restart,38.54206,38.66298,0.3027,106.76353,256,8,8,40,0,6,1447,510
+forward,3899510,warm,S4,restart,Model Forward,restart,33.33128,33.45493,0.33834,140.21846,512,8,8,40,0,6,1447,510
+forward,3899510,live,S0,initial,,,119.07041,119.21081,0.02479,0,,,,32,0,6,1447,510
+forward,3899510,live,S1,commit,Runtime,keep,0.61172,0.72611,0.02325,0.72611,,,,32,0,6,1447,510
+forward,3899510,live,S2,commit,Model Forward,recapture,3.28557,3.39689,0.27926,4.123,512,8,8,40,0,6,1447,510
+forward,3899510,live,S3,commit,Model Forward,recapture,14.78828,14.90912,0.23711,19.03212,256,8,8,40,0,6,1447,510
+forward,3899510,live,S4,rollback,Model Forward,restore,0.91829,1.03362,0.24022,20.06574,512,8,8,40,0,6,1447,510
+forward,3899510,both,S0,initial,,,127.87631,128.00508,0.02983,0,,,,32,0,6,1447,510
+forward,3899510,both,S1,commit,Runtime,keep,0.58503,0.68958,0.0275,0.68958,,,,32,0,6,1447,510
+forward,3899510,both,S2,commit,Model Forward,recapture,2.96755,3.06886,0.28433,3.75844,512,8,8,40,0,6,1447,510
+forward,3899510,both,S3,commit,Model Forward,recapture,14.56458,14.68394,0.26155,18.44238,256,8,8,40,0,6,1447,510
+forward,3899510,both,S4,rollback,Model Forward,restore,0.92556,1.03575,0.24514,19.47813,512,8,8,40,0,6,1447,510
+reverse,3899490,cold,S0,initial,,,115.06141,115.19629,0.00685,0,,,,0,0,6,1447,510
+reverse,3899490,cold,S1,cold_restart,,,58.76227,58.89425,0.00658,58.89425,,,,0,0,6,1447,510
+reverse,3899490,cold,S2,cold_restart,,,57.56262,57.69864,0.29313,116.59289,512,8,8,0,0,6,1447,510
+reverse,3899490,cold,S3,cold_restart,,,62.66438,62.79379,0.26511,179.38668,256,8,8,0,0,6,1447,510
+reverse,3899490,cold,S4,cold_restart,,,57.61353,57.74422,0.27388,237.1309,512,8,8,0,0,6,1447,510
+reverse,3899490,warm,S0,initial,,,122.26757,122.39735,0.02962,0,,,,32,0,6,1447,510
+reverse,3899490,warm,S1,restart,Runtime,restart,33.17221,33.30499,0.03864,33.30499,,,,32,0,6,1447,510
+reverse,3899490,warm,S2,restart,Model Forward,restart,32.83233,32.96145,0.32383,66.26644,512,8,8,40,0,6,1447,510
+reverse,3899490,warm,S3,restart,Model Forward,restart,37.50678,37.63792,0.32347,103.90436,256,8,8,40,0,6,1447,510
+reverse,3899490,warm,S4,restart,Model Forward,restart,32.22603,32.35399,0.31417,136.25835,512,8,8,40,0,6,1447,510
+reverse,3899490,live,S0,initial,,,118.27541,118.41232,0.02452,0,,,,32,0,6,1447,510
+reverse,3899490,live,S1,commit,Runtime,keep,0.57569,0.6755,0.02097,0.6755,,,,32,0,6,1447,510
+reverse,3899490,live,S2,commit,Model Forward,recapture,2.72279,2.82561,0.32956,3.50111,512,8,8,40,0,6,1447,510
+reverse,3899490,live,S3,commit,Model Forward,recapture,14.26538,14.37039,0.24023,17.8715,256,8,8,40,0,6,1447,510
+reverse,3899490,live,S4,rollback,Model Forward,restore,0.79225,0.90361,0.24745,18.77511,512,8,8,40,0,6,1447,510
+reverse,3899490,both,S0,initial,,,128.30668,128.44142,0.02964,0,,,,32,0,6,1447,510
+reverse,3899490,both,S1,commit,Runtime,keep,0.60608,0.71023,0.02985,0.71023,,,,32,0,6,1447,510
+reverse,3899490,both,S2,commit,Model Forward,recapture,3.00158,3.10522,0.28704,3.81545,512,8,8,40,0,6,1447,510
+reverse,3899490,both,S3,commit,Model Forward,recapture,14.30634,14.42103,0.24186,18.23648,256,8,8,40,0,6,1447,510
+reverse,3899490,both,S4,rollback,Model Forward,restore,0.827,0.93827,0.25353,19.17475,512,8,8,40,0,6,1447,510

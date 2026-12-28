@@ -1,0 +1,13 @@
+﻿step,expected,actual,action,success,seconds,elapsed,n,id_diff,lp_diff,max_abs,changed_from_prior,negative,issue,path_match,source
+S0,,,,,127.06307,127.31258,84,0,0,0.0,,,,True,8407cacf838cb26f785859eca48cdac95d18e3d19692d90d8c4a0288d27f2aad
+S1,Model Forward,Model Forward,recapture,True,3.81032,4.03526,84,0,0,0.0,0,,,True,a61041f8538b94abe321203c6247001b5ffbd351167cd929ed3f4c6683c802fd
+S2,Model Forward,Model Forward,recapture,True,3.98343,4.21611,84,0,0,0.0,62,,,True,7d17b55615cf0204a01b901f2b8d82b2e8cab1f44d330f2c4ce566a8b21a4319
+S3,Model Forward,Model Forward,restore,True,0.97517,1.21896,84,0,0,0.0,62,,,True,a61041f8538b94abe321203c6247001b5ffbd351167cd929ed3f4c6683c802fd
+S4,Model Forward,Model Forward,recapture,True,15.18975,15.41532,84,0,0,0.0,0,,,True,9fb5b8abbf0770fdac4f987f48d7c419aba409f280dab5bc0c4cbdab469d9e3a
+S5,Model Forward,Model Forward,recapture,True,14.8021,15.02418,84,0,0,0.0,84,,,True,cab3be1de415d2fb26d7d8bef89194747b9d4dce3886d9ec635ba71b566edf43
+S6,Model Forward,Model Forward,restore,True,0.87581,1.09928,84,0,0,0.0,84,,,True,9fb5b8abbf0770fdac4f987f48d7c419aba409f280dab5bc0c4cbdab469d9e3a
+S7,Runtime,Runtime,keep,True,0.42098,0.6416,84,0,0,0.0,0,,,True,ae191544dfc3c7f7c0543a89ba9661f54bbe1cf32b65c1692ce6dbda84f4db2c
+S8,Runtime,Runtime,keep,True,0.42982,0.6518,84,0,0,0.0,0,,,True,c620358b6063ccfdd9cf062a35b55ef7c9580e3bc1ce1f432e4e284ef63f5b11
+S9,warm restart,warm restart,restart,True,38.97248,39.21183,84,0,0,0.0,0,,,True,d9a617a09bf446c263fe5b67fd04b8961037f35a9286f4b5420c386188ba402f
+S10,,warm restart,,False,0.12529,0.33213,84,0,0,0.0,0,reject,,True,d9a617a09bf446c263fe5b67fd04b8961037f35a9286f4b5420c386188ba402f
+syntax,,warm restart,,False,0.10616,0.31822,84,0,0,0.0,0,fix_source,,True,d9a617a09bf446c263fe5b67fd04b8961037f35a9286f4b5420c386188ba402f

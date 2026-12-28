@@ -1,0 +1,75 @@
+[
+  {
+    "job": 3899213,
+    "stage": "runner initialization",
+    "issue": "emit argument name collision",
+    "attempts": 4,
+    "service_boots": 0,
+    "scored": false
+  },
+  {
+    "job": 3899281,
+    "stage": "short input control",
+    "issue": "zero reuse",
+    "short_steps": [
+      {
+        "tag": "S0",
+        "prompt_tokens": 48,
+        "hits": [
+          0,
+          0,
+          0
+        ],
+        "problems": [
+          "no controlled prefix reuse"
+        ]
+      },
+      {
+        "tag": "S1",
+        "prompt_tokens": 48,
+        "hits": [
+          0,
+          0,
+          0
+        ],
+        "problems": [
+          "no controlled prefix reuse"
+        ]
+      },
+      {
+        "tag": "S2",
+        "prompt_tokens": 48,
+        "hits": [
+          0,
+          0,
+          0
+        ],
+        "problems": [
+          "no controlled prefix reuse"
+        ]
+      },
+      {
+        "tag": "S3",
+        "prompt_tokens": 48,
+        "hits": [
+          0,
+          0,
+          0
+        ],
+        "problems": [
+          "no controlled prefix reuse"
+        ]
+      }
+    ],
+    "scored": false
+  },
+  {
+    "job": 3899295,
+    "stage": "missing receipt",
+    "issue": "[Errno 122] Disk quota exceeded",
+    "failed_lane": "warm",
+    "step": "S0",
+    "elapsed": 128.05404,
+    "scored": false
+  }
+]

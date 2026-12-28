@@ -1,0 +1,39 @@
+test_ambiguous_and_missing_context_are_rejected (test_history.BuildHistory.test_ambiguous_and_missing_context_are_rejected) ... ok
+test_exact_change_new_file_and_deletion (test_history.BuildHistory.test_exact_change_new_file_and_deletion) ... ok
+test_forbid_traversal (test_history.BuildHistory.test_forbid_traversal) ... ok
+test_native_context_and_release_changes_both_survive (test_history.BuildHistory.test_native_context_and_release_changes_both_survive) ... ok
+test_unchanged_or_absent_condition_cannot_pass (test_history.BuildHistory.test_unchanged_or_absent_condition_cannot_pass) ... ok
+test_all_lanes_and_rollback (test_lifecycle.Lifecycle.test_all_lanes_and_rollback) ... ok
+test_cache_mismatch (test_score.ScoreTest.test_cache_mismatch) ... ok
+test_changed_nonmarker_logprob (test_score.ScoreTest.test_changed_nonmarker_logprob) ... ok
+test_cold_does_not_reuse_process (test_score.ScoreTest.test_cold_does_not_reuse_process) ... ok
+test_cold_transcript_corrupted (test_score.ScoreTest.test_cold_transcript_corrupted) ... ok
+test_criticized_terminal_not_silent (test_score.ScoreTest.test_criticized_terminal_not_silent) ... ok
+test_cross_lane_bad_revision (test_score.ScoreTest.test_cross_lane_bad_revision) ... ok
+test_cross_lane_missing_version (test_score.ScoreTest.test_cross_lane_missing_version) ... ok
+test_cross_state_warning_requires_matching_reuse_in_all_lanes (test_score.ScoreTest.test_cross_state_warning_requires_matching_reuse_in_all_lanes) ... ok
+test_duplicate_begin (test_score.ScoreTest.test_duplicate_begin) ... ok
+test_end_missing_after_last_response (test_score.ScoreTest.test_end_missing_after_last_response) ... ok
+test_explicit_fallback_is_charged (test_score.ScoreTest.test_explicit_fallback_is_charged) ... ok
+test_extra_error_never_becomes_a_warning (test_score.ScoreTest.test_extra_error_never_becomes_a_warning) ... ok
+test_finalize_kernel_is_not_selection (test_score.ScoreTest.test_finalize_kernel_is_not_selection) ... ok
+test_implicit_worker_fallback (test_score.ScoreTest.test_implicit_worker_fallback) ... ok
+test_mask_normalization (test_score.ScoreTest.test_mask_normalization) ... ok
+test_miss_is_not_a_hit (test_score.ScoreTest.test_miss_is_not_a_hit) ... ok
+test_missing_begin_disqualifies_route (test_score.ScoreTest.test_missing_begin_disqualifies_route) ... ok
+test_missing_raw_trace (test_score.ScoreTest.test_missing_raw_trace) ... ok
+test_mixed_kernel_launch_on_one_rank (test_score.ScoreTest.test_mixed_kernel_launch_on_one_rank) ... ok
+test_no_changes_and_rollback_depth (test_score.ScoreTest.test_no_changes_and_rollback_depth) ... ok
+test_no_credit_after_incomplete_attempt (test_score.ScoreTest.test_no_credit_after_incomplete_attempt) ... ok
+test_nonfinite_null_and_wrong_marker_scores (test_score.ScoreTest.test_nonfinite_null_and_wrong_marker_scores) ... ok
+test_slurm_output_can_recover_cost_but_not_success (test_score.ScoreTest.test_slurm_output_can_recover_cost_but_not_success) ... ok
+test_split_startup_edits_rollback_controls_and_proof (test_score.ScoreTest.test_split_startup_edits_rollback_controls_and_proof) ... ok
+test_unexplained_failure_at_end (test_score.ScoreTest.test_unexplained_failure_at_end) ... ok
+test_wrong_kernel_shape_with_correct_tokens (test_score.ScoreTest.test_wrong_kernel_shape_with_correct_tokens) ... ok
+test_wrong_rejection_reason (test_score.ScoreTest.test_wrong_rejection_reason) ... ok
+test_wrong_source (test_score.ScoreTest.test_wrong_source) ... ok
+
+----------------------------------------------------------------------
+Ran 34 tests in 0.333s
+
+OK

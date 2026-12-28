@@ -1,0 +1,3 @@
+﻿route,median_commit,median_undo,median_cycle,total_updates,checks,total_with_checks,cycles
+plugin,0.85918,0.73675,1.57892,6.26152,0.85215,7.11367,3
+live,1.88024,0.78102,2.6957199999999997,7.8650899999999995,1.03907,8.90416,3

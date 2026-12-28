@@ -1,0 +1,25 @@
+﻿lane,tag,rank,expected_block,observed_calls,recorded_shapes,launches_verified,names,raw_trace,sha256
+cold,S2,0,512,8,"[[512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S2-TP-0.trace.json.gz,596c5701d7a1987aa66b4adfc47dbc6d07fd9beafdbcf4c1a0951e8681911964
+cold,S2,1,512,8,"[[512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S2-TP-1.trace.json.gz,cd550e6e71485d21612eddd9839bfa2d956565a068b5b0975963a952ca6d9291
+cold,S3,0,256,8,"[[256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S3-TP-0.trace.json.gz,cefafa022db73c023e61f64597d279461bfb652eff3b1d7db1d30a59abd37c8e
+cold,S3,1,256,8,"[[256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1], [256, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S3-TP-1.trace.json.gz,218119f9c8df258eee10cce5c51f92f137c621fee32d86a19516675f47f6c715
+cold,S4,0,512,8,"[[512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S4-TP-0.trace.json.gz,eb707ad9586035b1a738fa07efdabe9d385c9db58e1a1d06fe8b81e389fdb6e1
+cold,S4,1,512,8,"[[512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1], [512, 1, 1]]",True,"[""void sglang::argmax_kernel<float, long, true>(sglang::ArgMaxParams)""]",S4-TP-1.trace.json.gz,c5d26019a73d4317a9113d9450a0e43061c359756a6d1bde1728bddab6f4f14d
+warm,S2,0,512,,[],False,null,,
+warm,S2,1,512,,[],False,null,,
+warm,S3,0,256,,[],False,null,,
+warm,S3,1,256,,[],False,null,,
+warm,S4,0,512,,[],False,null,,
+warm,S4,1,512,,[],False,null,,
+live,S2,0,512,,[],False,null,,
+live,S2,1,512,,[],False,null,,
+live,S3,0,256,,[],False,null,,
+live,S3,1,256,,[],False,null,,
+live,S4,0,512,,[],False,null,,
+live,S4,1,512,,[],False,null,,
+both,S2,0,512,,[],False,null,,
+both,S2,1,512,,[],False,null,,
+both,S3,0,256,,[],False,null,,
+both,S3,1,256,,[],False,null,,
+both,S4,0,512,,[],False,null,,
+both,S4,1,512,,[],False,null,,

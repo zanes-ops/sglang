@@ -1,0 +1,37 @@
+﻿pr,anchor,commits,package_edits,applicable,blocked,parent,last,original_goal
+56564,release,3,1,0,1,aedbce50b76bacc9410917cc313d41ec0c5b4348,6f3a866dfcb955644062f89e5ce403b40a0ae2f6,MI455X 的 Muse Spark，原先用脚本导出整组开关，迁移到新版 TP4 启动环境
+52940,release,4,2,0,2,ea9480eae519053b52b1182932544ef16e4d2a56,e22ea104524893d40383b619d9c76c30b961bcf0,前缀共享且预填需重放尾部的 SWA，预算按轮创建
+55135,release,2,2,0,2,b4dcd646db35948322eb8fc4b336c90533dc1645,46b2a39db56c38a75f68336739a73707f6cfa493,已有多轮流式会话，按指定旧轮次负偏移分支
+56368,release,5,3,0,3,8f0bb4daee027ee69444b6e2105b0ba07942f1ea,915c5e42f3b667123abd889096df7f5193532b9b,共享滑窗池有非整页提示尾段，调度准入后提交预留
+55443,release,2,2,0,2,e8acff9e2e533bc855a7ce6f285dbf08ca43fb81,6540e319bc43ef326d51bda474db5b62998ceb6c,SM90 安装 sgl_fa3，QSA 稀疏解码且 Q 和 KV 为 BF16
+48600,release,3,2,0,2,640918b71bead6507132498b96428d88f2bbd459,4327bddf4241c636a61b63027a4d2858850933a1,Intel XPU 从同模型紧凑池切换到统一内存 HiCache，需支持 stride 的扩展，旧版不支持该组合
+55193,release,6,4,0,4,12b7d3658b105e74b66001658b623e52f28c43ef,bc13f2730fee776ffae70e3d57593770d6de14d5,gfx950 AITER 上 Qwen4-Exp，BF16 无偏置 GDN，解码不超过 64 行，开启合并且无 LoRA 和 CPU 卸载
+51069,release,2,2,0,2,4003bf1077debcca3fccfa6e0d7b56ed584aa727,895fb49f9e31b755076823fc77831b5eedfa479e,独立昇腾 LLaDA-Image 图像流水线，原 FlashInfer 条件编码路径不适用
+56245,release,4,3,0,3,878e6f1f4366e2c56896d9d672023ba2828659c9,8ff130341e8f353e8b9798d8dcd043d5c209923a,混合 Mamba 模型流式会话，推测验证越过停止点且有跟踪槽
+49563,reverse_then_replay,2,2,2,0,e50b791a0c14ece7fc8271837fd90aa131e0a7ac,44f226cba745aebe769460c92be5529f85380ef2,HIP DeepSeek V4.1，注意力 DP 为一，启用有界尾层重放，关闭图池借用和请求窗口
+56125,release,2,2,0,2,1796c3afccbbdaffff9fde89df011b4a1778d4d2,6a0aa4f887fcf5578217c7262cc7fe4b143493fa,PD 解码启用 radix，存在可淘汰页而物理空闲不足，含 SWA 或 HiSparse
+53732,release,2,2,0,2,8ccd7e56df8783bed59dbd57346ee7eba3f1dfd5,8f01bb1cb030009945fdb7add82c9b3ba811fe25,昇腾 DSV4 分段预填图与多路 TP，CANN 9.2 旧宽度可能使捕获直接失败
+55249,release,4,4,0,4,9c0721f5391b96f5ae4849c8d71902eeac58f257,03264328012f2d9b7efbffc0ea197233fdcf0a25,非 HIP 的 Kimi K3，MegaMoE 共享专家走注意力 TP，双集合操作可用 push
+55095,reverse_then_replay,5,3,3,0,6732a32662f195b71004355df19a0312f48dc7dc,8ad16af70ae62b3b14ed0a372863b90fcd0be34e,SM107 MiniMax M3 的 MSA-v1 NVFP4，编译器拒绝 QMUL4
+56021,release,4,4,0,4,a45533e49071c667090fa94a523c1d6f846c15a9,c269f609dd724c608eea9cea3bd6d236abefd426,OpenAI 流式工具解析使用按请求新建的 Ling3 检测器
+54827,release,4,4,0,4,17c88d2f868c0e2304b52610815c36401191dce5,0dcd3f7719fd891011225cc18803c35abf680997,CUDA Kimi K3 开启多 rank DWDP，MLA 和潜变量投影满足未量化及整除条件
+51667,release,4,4,0,4,99e4233f633a9835987308e6f0a7fb262fc34d62,c6dc1c423e1c5ddd94e7031062e548d3e58ab9ad,Python 调度器启用有界 LPM 或 UniBoost，另有 LLaDA 图像组件引用迁移
+52660,release,4,3,0,3,1f713857aa37c065bf2168f7570a7058d43396a1,5e2db63f6d0463533ecc37770b616f2ed2e721a6,Mamba HiCache 回载被拒，排空后新建请求且原锚点状态有效
+49855,release,3,3,0,3,23a45fd33921164fa440fd7c28cc63341259c28c,889aa1c0b00c64518a4840650af2a2a96edf6567,内存压力、优先级抢占或暂停触发调度撤回
+53054,reverse_then_replay,5,5,5,0,5f241eb8ba6cb43b5dde2d0e57f3ab1c482202ef,300a82ef11a3f87081cb57dac4e12293816d0a56,ROCm AITER 的 DSpark MLA 加 TP 图验证，实请求无自定义掩码
+56385,release,3,3,0,3,a058e010f853ce2a4de8cfd9e6f5a2454dd3bd31,426bc87ed9348f211179a26e4d0847a73c4efb21,昇腾 A2 或 A3 的 W4A8、W8A8 专家，强制融合 GMM1 且启用图
+54361,release,4,4,0,4,a3d904933ce453e4aaafab49b348eac53d7d9d10,40f1af47136b157cba8f8004da8b0e7c2f51984a,NVIDIA DSpark 启用提供自定义双图运行时的插件，TP 一致且无注意力 DP
+54076,release,3,3,0,3,352956dc34f60d5be06cda7a2a8838034ed5b6de,2e502eec3e7853094ee214f8f25cdec88ea94bc9,GLM5.3 入口异步处理图片，提示缺少图片占位符
+56603,release,3,3,0,3,f8e8eb8e20d8b2b697a058a6eda5ea03b46f8bf2,601b6e9b36a9b68af0fbffff981e6bf7ce34e6d9,多秩广播和点对点传送空字典
+55257,release,6,5,0,5,a058e010f853ce2a4de8cfd9e6f5a2454dd3bd31,20e9d16b20446acb94046fbc14fae1b20400eaa6,昇腾 A2 的 DeepSeek-V4.1 ModelSlim INT8，CPU 放置、host_uva、无副本和池，非远端加载且已有同 TP 源分片
+55538,release,5,5,0,5,6acc5f8c4d579ee6c8cadaf782e0df033ff31774,f0cf4b612c555e362067de8d263455d71cb06151,入口持有已构建的 Kimi K3 或 Qwen VL 处理器和媒体缓存，模型为半精度
+53081,release,5,5,0,5,124c741c8c479b656bdde2fe0b8438c0f8645eea,60dd5b5ae9e174bd510f5ce10d4107f852818951,启用独立 Weight Cache 守护进程和 IPC，含静态专家放置
+45769,release,5,5,0,5,95fd43809d1a9247f6eb9a7b78aaf62a8ce4ca19,82eab3883eb240a58d513a589f0fc3de1bdc47c0,Python HTTP 管理路由，开启 memory saver 和管理员密钥，旧版无启动预备选项
+51282,release,10,7,0,7,6c9b9bcbe399ba53388b52b3265f993e7300e1ac,bd968fa2534df8227b66cb228e6d37a377f86521,首次接入 Step-5-Preview 纯文本，Triton 注意力、BF16 KV 和解码图
+54069,release,6,6,0,6,91bf7f075645daad65851afc1b88bd9a886ee2bb,dba6ad579687fc6ad3223e42315995e7197a334c,B200、Triton 3.8.0，FP8 块 128×128 的 MoE 命中新增调优表
+53205,release,6,5,0,5,a3f0bff5babfe18d3862e134449cd8fd11fcb84a,80c019f0c0e20a005eca57b054f4e218ef89d75b,Nemotron-H CUDA BF16、FlashInfer、静态线性草稿至多 8 词，旧启动参数已带开关且通过新校验
+53474,release,15,12,0,12,6a7eb7f2b66b1c2f2b0082826de2f3020176acbd,5b55518f3481b3a7641ff975d146616aaa3f144e,Ascend A3 DeepEP INT8，swiglu_limit 非空且非 fused_limit，扩展支持激活前截断
+55525,release,7,7,0,7,547254983ddcd0409de47384b704e0ead0e855c1,1b05038d3e663cbdef7b41c24ce58161469ca4a8,向已保存媒体的会话追加内容或创建分支，含流式编码器模型
+55774,release,9,7,0,7,94c0c02d4f75d382be3c9bec2cca14f66e4ad9a9,0f1419dbb21b587a4ee6cae6f5efb61c3e26a1b0,普通或 Ray HTTP 单 tokenizer，未指定 OMP 或 MKL 线程数且默认超过配额
+55910,release,10,10,0,10,ea9480eae519053b52b1182932544ef16e4d2a56,5f151799c31fcd1d1e986ba532bac45e3d66dd28,自动选择推理或工具解析器，模板含顶层未定义判断和单次布尔赋值
+54346,release,2,2,0,2,22bd5bc484df9a323b4b3b420ee552c9b6ebc6e8,bdb7b681ac437a3a56546053a72bc7aa1a6135d9,无 trie 的共享上下文 beam 搜索，开启快速词表选择且无 softcap 或 TP 汇集

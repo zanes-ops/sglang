@@ -1,0 +1,16 @@
+﻿route,state,cycle,graph,max_logprob_delta,seconds,request_s,token_count,selected_logprobs,other_scores
+plugin,original,0,original,0,75.72641,26.70649,32,24,72
+plugin,activate,1,recapture,0,2.27432,0.14608,32,24,72
+plugin,undo,1,recapture,0,0.8317,0.14215,32,24,72
+plugin,activate,2,recapture,0,0.85918,0.14452,32,24,72
+plugin,undo,2,recapture,0,0.7174,0.14033,32,24,72
+plugin,activate,3,recapture,0,0.84217,0.13837,32,24,72
+plugin,undo,3,recapture,0,0.73675,0.1407,32,24,72
+live,original,0,original,0,111.06834,6.93214,32,24,72
+live,activate,1,recapture,0,2.10298,0.19564,32,24,72
+live,undo,1,restore,0,0.77763,0.1455,32,24,72
+live,activate,2,recapture,0,1.88024,0.20527,32,24,72
+live,undo,2,restore,0,0.81548,0.15928,32,24,72
+live,activate,3,recapture,0,1.50774,0.19216,32,24,72
+live,undo,3,restore,0,0.78102,0.14122,32,24,72
+oracle,oracle,0,oracle,0,108.26825,6.87277,32,24,72

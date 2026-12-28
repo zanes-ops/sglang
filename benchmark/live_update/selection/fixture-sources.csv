@@ -1,0 +1,36 @@
+﻿suite,id,role,subject,reference,source_sha256
+CCX,S0,boot,Baseline clean startup,R0,44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+CCX,S1,commit,Triton kernel launch & threshold tuning (table_qk_norm_rope.py),R1,448d198b10503726bfb000f4c9a785f95cff06678b501092eac0d0d6a81af029
+CCX,S2,commit,Triton RoPE sign bug injection (Execution Witness),R2,417cec7707bd744c8026d4fb49fc4f2f769124cec49f0c61a471709a0a51df78
+CCX,S3,rollback,Fast 1-slot CUDA Graph rollback S2 -> S1,R1,448d198b10503726bfb000f4c9a785f95cff06678b501092eac0d0d6a81af029
+CCX,S4,commit,CUDA JIT .cuh threadblock tuning (argmax.cuh 512->256),R4,74cb70f32a6db8eaaae48037d98ebb4eab8b40fca5748a29fea8465f9d89182f
+CCX,S5,commit,CUDA JIT .cuh index bug injection (Native Execution Witness),R5,f38126f642e6023098f3890eadba95cc6f1022b277216b9f9ded9798e6587b66
+CCX,S6,rollback,0-dlopen 1-slot CUDA Graph rollback S5 -> S4,R4,74cb70f32a6db8eaaae48037d98ebb4eab8b40fca5748a29fea8465f9d89182f
+CCX,S7,commit,Runtime Sampler.forward optimization (#53941 path),R7,c0c2342c98cd794db8e05af69dd83035551b9ade6f38b07bea650f4a39ba5381
+CCX,S8,commit,Semantic logprob-only shift probe (Logprob Oracle Witness),R8,4a9a47b27839ccd8baf47b4acc4f3ca42860ecedeefabd9c31eb8bd7596acbd4
+CCX,S9,commit,Cross-file refactor adding new helper module (WARM_RESTART w/ WeightCache),R9,a437a37971f17d95b0b2ccbb2247903840f889f5acf91344a1512daa1b06312b
+CCX,S10,reject_signature,Negative Guard Probe: unsafe Sampler.forward signature change (REFUSED),R9,ab44d8b3ded930817e0cb92fb0e22ce59545172075977d455092340eaee634cd
+CCX,syntax,reject_syntax,Independent invalid source,R9,1ed55fd1623d941dc88765e3f9ef3b20fe29ba2e505efcccc873a0deb1cd192c
+D,D0,boot,baseline,,1b34a5a5421c86535ce1155dc4f77918d8cef01cf3d1195b1e37ef8827e643cc
+D,D1,edit,inspect gathered shapes,,c0f98a02927105aae02ec8ccf8c81f857db1d62b8d6736154b18792d064df1f8
+D,D2,edit,replace allocation and advanced indexing,,2f9b7be59c61410b6770e543615ee9a0089397d49cb0f38cf04f9b5238684f75
+D,D3,edit,synchronize TP token before measuring it,,10344a3f1166f8a9c04d7e2773a03a90930d0624c0bb9050a99e529dff2d618a
+D,D4,edit,try 256 threads per Argmax block,,ca5e7f453750f71a3bbac2790b710514c54ac5a60c53a34e95280ea97cff74c6
+D,D5,undo,restore 512-thread control,,10344a3f1166f8a9c04d7e2773a03a90930d0624c0bb9050a99e529dff2d618a
+D,D6,edit,tune medium-length fused QK/RoPE,,0d1e4ea32ac6d2dba49f76da395f962ed6096cdaff65d55f03429169b246d889
+D,D7,undo,restore original Triton launch for paired timing,,10344a3f1166f8a9c04d7e2773a03a90930d0624c0bb9050a99e529dff2d618a
+D,D8,edit,specialize unpadded single-row prefill,,d35eecfe9b419110410d3f4a8a42fd21ac83233968c9e90e84e84a6b3a5937c5
+D,D9,edit,avoid tuple scan in single-row detokenization,,509363a6c4cf1b30b174706d34af748e892bc1bc4da3f749a0b813f333b34933
+D,D10,edit,decode top-k token texts across positions in one call,,db347f1c585ed77f744b2cd630d4695d520f455a2424756e22214cf10b393a70
+RSInfer,A1,edit,srt/managers/schedule_policies/rankers/cache_agnostic.py,,82c7c1a90204c30cca168ab5720ae09c404e25ceeb866ef6636978386f5f2abf
+RSInfer,A10,edit,srt/arg_groups/validation_hook.py,,0d0e6cacc10788ffd7223384bf8f3d87c1c176691fa82da07e338a5bb7a6af17
+RSInfer,A2,edit,srt/managers/scheduler.py,,cf84ed71a34a50d58fbff420c3fe51ceca4dfe0fb569d947defb604001fc3c7d
+RSInfer,A3,edit,srt/layers/sampler.py,,439656a87e05076849d65e23444b8d11888f656999df893c1c1bc248e3bf421b
+RSInfer,A4,edit,srt/layers/layernorm.py,,325e3ca0012d0a05584162290784f878fe0a9d46a1bcefcf31e0f11ed9c7e955
+RSInfer,A5,edit,srt/layers/radix_attention.py,,2268228670fc49f7a2f9cc179d4a74c20ff07cd2d49ce51397053c5abce163c8
+RSInfer,A6,edit,srt/layers/attention/linear/gdn_backend.py,,b667a3c2bf7985cc803f05a117afe73dd7977f25b6fcc5154f0aaf1ef9daaafc
+RSInfer,A7,edit,srt/models/qwen3.py,,5d75eeb3b6e0d6d1c7835d34cb7b6ccebd44cce7d448a60ee44f8dab837f9848
+RSInfer,A8a,edit,srt/managers/tokenizer_manager.py,,08f538e950591a9dad333bcbb4eb5c5946f262cdfe8c8f66dde6c027790d4747
+RSInfer,A8b,edit,srt/managers/detokenizer_manager.py,,739c3c901b3ca6581e9e7572f464cd3862b1f99b99f1db230deb371db6f634ca
+RSInfer,A8c,edit,srt/entrypoints/http_server.py,,b7b9a9d1230ccf31b0d300b1987eba515048f5d4399631f99049316cb81af5c1
+RSInfer,A9,edit,srt/model_loader/loader.py,,80e04e1b68e8c77e4bf1b38fe000d4bf7e60019d2fc9f241fb5df981a70e8d07

@@ -1,0 +1,198 @@
+{
+  "commit": "84d8fd92739a4a76ceddba56e5a70605921c4ad2",
+  "task_list_blob": "a8612cf7341d674d7c20809efb8af53855661cd3",
+  "source": "https://github.com/NVIDIA/swe-serve/blob/84d8fd92739a4a76ceddba56e5a70605921c4ad2/task_list.csv",
+  "table": "https://arxiv.org/html/2609.26777v1",
+  "tasks": [
+    {
+      "id": "ss-sgl18760",
+      "topic": "推测解码超时次序",
+      "e2e": 1,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "db519786c0f535637a1cc24813f727f0f03fedc7",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl18760"
+    },
+    {
+      "id": "ss-sgl-dflash-v1-core-production",
+      "topic": "DFLASH 非重叠执行",
+      "e2e": 34,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "2a77a251c0e05105d78306d37709ae907ee2cc9d",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-dflash-v1-core-production"
+    },
+    {
+      "id": "ss-sgl-eagle-v2-tree-runtime",
+      "topic": "EAGLE 树运行时",
+      "e2e": 19,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "9c8d370f9d1648cebede0af0532b50b7a08b5d9e",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-eagle-v2-tree-runtime"
+    },
+    {
+      "id": "ss-sgl-cluster-dllm-serving-radix-graph",
+      "topic": "扩散语言模型 Radix 与图",
+      "e2e": 8,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "03268040971607e3beb63c7df72b0ffc437fd41e",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-cluster-dllm-serving-radix-graph"
+    },
+    {
+      "id": "ss-sgl19044-sdar-day0-production",
+      "topic": "SDAR 模型接入",
+      "e2e": 2,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "9b18d85cd1e2eca88b8c6dc80e2f099429ef11f9",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl19044-sdar-day0-production"
+    },
+    {
+      "id": "ss-sgl-qwen35-dense-moe-core-serving",
+      "topic": "Qwen3.5 稠密与 MoE",
+      "e2e": 16,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "c933970f564213dc134c32347db73d8ff4cdab40",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-qwen35-dense-moe-core-serving"
+    },
+    {
+      "id": "ss-sgl-transformers5-compute-runtime",
+      "topic": "Transformers 后端",
+      "e2e": 3,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "cd05fcd10009991f57b796c4e5c6be189c5192df",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-transformers5-compute-runtime"
+    },
+    {
+      "id": "ss-sgl-transformers5-moe-core-serving",
+      "topic": "Transformers 5 MoE",
+      "e2e": 4,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "1ea15d48fd4393d6ce90779cec223ff9a6ed580b",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-transformers5-moe-core-serving"
+    },
+    {
+      "id": "ss-sgl-gemma4-speculative-execution",
+      "topic": "Gemma 4 推测解码",
+      "e2e": 4,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "a5600b35777fd1e6b3555d7acc0c8ce5a5e23ca8",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-gemma4-speculative-execution"
+    },
+    {
+      "id": "ss-sgl-gemma4-moe-core-serving",
+      "topic": "Gemma 4 MoE 服务",
+      "e2e": 3,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "3fef53c4d295dae074012c3036fe263cdec4ed7e",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-gemma4-moe-core-serving"
+    },
+    {
+      "id": "ss-sgl-cluster-ngram-trie-refactor",
+      "topic": "N-gram 树与状态匹配",
+      "e2e": 4,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "a7d4aa07271dca16af91dcc73d7f582680fcdb29",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-cluster-ngram-trie-refactor"
+    },
+    {
+      "id": "ss-sgl-cluster-ngram-sam-corpus",
+      "topic": "N-gram 语料",
+      "e2e": 2,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "d04b2fd826e55900c1bd69467ac0f2f2b6711e85",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-cluster-ngram-sam-corpus"
+    },
+    {
+      "id": "ss-sgl-cluster-score-seqcls",
+      "topic": "序列分类评分",
+      "e2e": 3,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "31b10ee672b752c8cb9111b5a9bacc68e42714bf",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-cluster-score-seqcls"
+    },
+    {
+      "id": "ss-sgl28754-spec-v2-session-commit",
+      "topic": "会话 KV 提交",
+      "e2e": 32,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "5e92f7419d73d71c15000c68d9878ea4c335648a",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl28754-spec-v2-session-commit"
+    },
+    {
+      "id": "ss-sgl-runtime-metadata-lifecycle",
+      "topic": "EAGLE3 元数据生命周期",
+      "e2e": 110,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "3d8041a0a37654f9c956dc854dcabad33ef15c5f",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-runtime-metadata-lifecycle"
+    },
+    {
+      "id": "ss-sgl-pcg-mixed-flashinfer-replay",
+      "topic": "混合分块的 CUDA Graph 回放",
+      "e2e": 3,
+      "gpu": 1,
+      "priority": "首轮建议",
+      "status": "未执行",
+      "task_definition": "2a22835bcd056788ff8589c98d92ffe9e177e62e",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-pcg-mixed-flashinfer-replay"
+    },
+    {
+      "id": "ss-sgl-gemma4-pcg-execution",
+      "topic": "Gemma 4 分段图",
+      "e2e": 6,
+      "gpu": 1,
+      "priority": "其余保留",
+      "status": "未执行",
+      "task_definition": "87759d9ae9b7bc6efd7623e7d441adb9d516b90a",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-gemma4-pcg-execution"
+    },
+    {
+      "id": "ss-sgl-cluster-glmv-sampling-restore",
+      "topic": "GLM-V 采样惩罚",
+      "e2e": 13,
+      "gpu": 1,
+      "priority": "首轮建议",
+      "status": "未执行",
+      "task_definition": "e4343eec4fa215449f8758cb644048e83a66ce03",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl-cluster-glmv-sampling-restore"
+    },
+    {
+      "id": "ss-sgl20960-sparse-embed-overrides-v2",
+      "topic": "评分接口混合输入",
+      "e2e": 9,
+      "gpu": 1,
+      "priority": "首轮建议",
+      "status": "未执行",
+      "task_definition": "de594155a4b97749dd0c3b502f71415dae974899",
+      "url": "https://github.com/NVIDIA/swe-serve/tree/84d8fd92739a4a76ceddba56e5a70605921c4ad2/tasks/ss-sgl20960-sparse-embed-overrides-v2"
+    }
+  ]
+}

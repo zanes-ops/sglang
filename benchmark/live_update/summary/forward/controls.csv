@@ -1,0 +1,5 @@
+﻿lane,case,phase,success,code,diagnostics,seconds,combined_seconds,undo_depth,before,after,kept
+live,unchanged,commit,False,no_changes,[],0.09442,0.19656,1,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,True
+live,invalid,prepare,False,fix_source,['LU_INVALID_SOURCE'],0.09043,0.19656,1,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,True
+both,unchanged,commit,False,no_changes,[],0.08909,0.19154,1,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,True
+both,invalid,prepare,False,fix_source,['LU_INVALID_SOURCE'],0.09111,0.19154,1,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,0a2c49ff7d97ba730dcd67a0a416d812030ddcd9563ee0063aa6c153b24e9e92,True

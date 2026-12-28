@@ -1,0 +1,23 @@
+--- a/python/sglang/srt/models/qwen3.py
++++ b/python/sglang/srt/models/qwen3.py
+@@ -896,13 +896,19 @@
+
+         if self.pp_group.is_last_rank:
+             if not get_embedding:
+-                return self.logits_processor(
++                result = self.logits_processor(
+                     input_ids,
+                     hidden_states,
+                     self.lm_head,
+                     forward_batch,
+                     aux_hidden_states,
+                 )
++                # Qwen3 plain-text generation excludes the two reasoning delimiters.
++                # Only full-vocabulary logits can be indexed by global token ID.
++                logits = result.next_token_logits
++                if logits is not None and logits.shape[-1] > 151668:
++                    logits[..., 151667:151669] = torch.finfo(logits.dtype).min
++                return result
+             else:
+                 return self.pooler(hidden_states, forward_batch)
+         else:

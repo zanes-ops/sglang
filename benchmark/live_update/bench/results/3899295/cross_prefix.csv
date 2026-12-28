@@ -1,0 +1,6 @@
+﻿lane,tag,empty_hits,repeat_hits,identical_prefix_tokens,max_lp_delta_before_divergence,same_tokens,same_text,diff_pos_1based,left_id,right_id,raw_problems,raw_warnings
+cold,S0,0,192,5,0.03775888681411743,False,False,6,1447,510,"[""prefix reuse changed the completion""]",[]
+cold,S1,0,192,5,0.03775888681411743,False,False,6,1447,510,"[""prefix reuse changed the completion""]",[]
+cold,S2,0,192,5,0.037758827209472656,False,False,6,1447,510,"[""prefix reuse changed the completion""]",[]
+cold,S3,0,192,5,0.037758827209472656,False,False,6,1447,510,"[""prefix reuse changed the completion""]",[]
+cold,S4,0,192,5,0.037758827209472656,False,False,6,1447,510,"[""prefix reuse changed the completion""]",[]

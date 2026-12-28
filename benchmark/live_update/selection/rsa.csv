@@ -1,0 +1,13 @@
+﻿case,model,level,stage,triggers,rerun,result,action,time,undo,undo_time,output,restored,source,reason,path
+A1,Qwen3-0.6B,Runtime,serve,srt/managers/schedule_policies/rankers/cache_agnostic.py::FcfsRanker.sort,,applied,keep,0.26231,undo,0.21952,True,True,True,,srt/managers/schedule_policies/rankers/cache_agnostic.py
+A2,Qwen3-0.6B,Runtime,serve,srt/managers/scheduler.py::Scheduler.event_loop_overlap,,applied,keep,0.60725,undo,0.22605,True,True,True,,srt/managers/scheduler.py
+A3,Qwen3-0.6B,Runtime,serve,srt/layers/sampler.py::Sampler.forward,,applied,keep,0.31617,undo,0.22709,True,True,True,,srt/layers/sampler.py
+A4,Qwen3-0.6B,Model Forward,graphs,srt/layers/layernorm.py::RMSNorm.forward_cuda,graphs,applied,recapture,2.89689,restore,0.75441,True,True,True,,srt/layers/layernorm.py
+A5,Qwen3-0.6B,Model Forward,graphs,srt/layers/radix_attention.py::RadixAttention.forward,graphs,applied,recapture,2.52522,restore,0.77341,True,True,True,,srt/layers/radix_attention.py
+A6,Qwen3.5-0.8B,Model Forward,graphs,srt/layers/attention/linear/gdn_backend.py::GDNAttnBackend.forward_decode,graphs,refused,,36.11282,,,,,True,recovered_via_warm_restart,srt/layers/attention/linear/gdn_backend.py
+A7,Qwen3-0.6B,Model Forward,fwd graphs,srt/models/qwen3.py::Qwen3ForCausalLM.forward,graphs,applied,recapture,2.62298,restore,0.73392,True,True,True,,srt/models/qwen3.py
+A8a,Qwen3-0.6B,Runtime,,srt/managers/tokenizer_manager.py::TokenizerManager.detokenize_top_logprobs_tokens,,applied,keep,0.33421,undo,0.22975,True,True,True,,srt/managers/tokenizer_manager.py
+A8b,Qwen3-0.6B,Runtime,,srt/managers/detokenizer_manager.py::DetokenizerManager._grouped_batch_decode,,applied,keep,0.29159,undo,0.22263,True,True,True,,srt/managers/detokenizer_manager.py
+A8c,Qwen3-0.6B,Runtime,,srt/entrypoints/http_server.py::generate_request,,applied,keep,0.31157,undo,0.22683,True,True,True,,srt/entrypoints/http_server.py
+A9,Qwen3-0.6B,Runtime,,srt/model_loader/loader.py::_load_validated_weights,,applied,keep,0.50995,undo,0.2152,True,True,True,,srt/model_loader/loader.py
+A10,Qwen3-0.6B,full restart,,,,check only,,,,,,,,external_cold_start,srt/arg_groups/validation_hook.py

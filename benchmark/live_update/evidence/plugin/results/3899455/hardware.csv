@@ -1,0 +1,3 @@
+device, name, driver_version, memory.total [MiB]
+device-5a02ce45e0, NVIDIA B200, 580.178.04, 183359 MiB
+device-84b84775b3, NVIDIA B200, 580.178.04, 183359 MiB

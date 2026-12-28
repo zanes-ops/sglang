@@ -1,0 +1,24 @@
+{
+  "release": "3d80e49b30d2a4352a0763614b1fc68e310d2dc9",
+  "scope": "isolated CPU functions and assumed stage records only",
+  "package_objects": 8431,
+  "revisions": [
+    "b1715030f5f393131e9b90b111beabb0211ac796772dbc459fca4261eed23ad2",
+    "7465fb78a139c64efbb63624b91fd7ee016a4ebc64ba64eec483d5c0eb09844e",
+    "13f261c920d61d09130cd342b09aea83d2ca948562ac1bf29368ce6bafc95918",
+    "0b0d39bde824b41113ce2e125d89cd1befce5eb665195e34af1c2e97132c405a",
+    "13f261c920d61d09130cd342b09aea83d2ca948562ac1bf29368ce6bafc95918"
+  ],
+  "ranking_examples": 16,
+  "forward_examples": 12,
+  "conditional_plans_for_direct_diffs": [
+    "Runtime",
+    "Model Forward",
+    "Model Forward",
+    "Model Forward"
+  ],
+  "markers": [
+    "<think>",
+    "</think>"
+  ]
+}

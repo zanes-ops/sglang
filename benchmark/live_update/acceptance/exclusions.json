@@ -1,0 +1,48 @@
+{
+  "3899213": "TypeError: emit() got multiple values for argument 'kind'",
+  "3899252": "RuntimeError: missing equivalent prefix reuse",
+  "3899281": {
+    "hits": [
+      0,
+      0,
+      0
+    ],
+    "num_tokens": [
+      48,
+      48,
+      22
+    ],
+    "problems": [
+      "no controlled prefix reuse"
+    ]
+  },
+  "3899296": {
+    "event": "observed_pair",
+    "ts": 1798463157.6577663,
+    "lane": "plugin",
+    "state": "original",
+    "cycle": 0,
+    "hits": [
+      0,
+      192,
+      0
+    ],
+    "lengths": [
+      232,
+      232,
+      22
+    ],
+    "first_scores": [
+      -22.54547691345215,
+      -18.67047691345215,
+      -10.857977867126465
+    ]
+  },
+  "3899295": {
+    "event": "failure",
+    "elapsed": 128.05404,
+    "reason": "[Errno 122] Disk quota exceeded",
+    "tag": "S0",
+    "lane": "warm"
+  }
+}

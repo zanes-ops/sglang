@@ -1,0 +1,109 @@
+{
+  "history": 146,
+  "episodes": 36,
+  "source_files": 432,
+  "overlay_files": 55,
+  "overlay_steps": 35,
+  "graph_conditional_only": {
+    "Model Forward": 12,
+    "warm restart": 3
+  },
+  "graph_draw": {
+    "not_drawn": 7,
+    "one_candidate": 8
+  },
+  "forward_strata": {
+    "backend": 64,
+    "graph_only": 15,
+    "forward_state": 1
+  },
+  "all_forward_missing": {
+    "one_candidate": 29,
+    "not_drawn": 24,
+    "in_history": 27
+  },
+  "all": {
+    "n": 146,
+    "task": {
+      "F": 32,
+      "R": 36,
+      "W": 40,
+      "M": 27,
+      "S": 9,
+      "T": 2
+    },
+    "family": {
+      "F": 32,
+      "R": 36,
+      "W": 40,
+      "backend": 27,
+      "S": 9,
+      "T": 2
+    },
+    "offline": {
+      "outside_python": 4,
+      "full restart": 59,
+      "Runtime": 25,
+      "warm restart": 31,
+      "swap only": 27
+    },
+    "loaded_rank": 95,
+    "name_prior": 43,
+    "prior_rank": 27,
+    "prior_both": 27,
+    "name_after": 44,
+    "prior_serve": 23
+  },
+  "python": {
+    "n": 142,
+    "task": {
+      "F": 31,
+      "R": 36,
+      "W": 40,
+      "M": 24,
+      "S": 9,
+      "T": 2
+    },
+    "family": {
+      "F": 31,
+      "R": 36,
+      "W": 40,
+      "backend": 24,
+      "S": 9,
+      "T": 2
+    },
+    "offline": {
+      "full restart": 59,
+      "Runtime": 25,
+      "warm restart": 31,
+      "swap only": 27
+    },
+    "loaded_rank": 94,
+    "name_prior": 42,
+    "prior_rank": 26,
+    "prior_both": 26,
+    "name_after": 43,
+    "prior_serve": 22
+  },
+  "forward_python": {
+    "n": 24,
+    "task": {
+      "M": 24
+    },
+    "family": {
+      "backend": 24
+    },
+    "offline": {
+      "warm restart": 3,
+      "full restart": 7,
+      "swap only": 12,
+      "Runtime": 2
+    },
+    "loaded_rank": 11,
+    "name_prior": 0,
+    "prior_rank": 0,
+    "prior_both": 0,
+    "name_after": 0,
+    "prior_serve": 0
+  }
+}

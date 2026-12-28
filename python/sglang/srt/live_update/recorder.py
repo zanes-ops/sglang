@@ -317,6 +317,8 @@ class _RecorderState:
                     path = vars(module).get("__file__")
                     if isinstance(path, str) and path.startswith(self.root):
                         loaded.add(path[self.root_len :])
+            # Triton invalidates its live registry on swap. Only CUDA JIT
+            # consumes an inventory of specializations for precompilation.
             return StageRecord(
                 role=self.role or ProcessRole.HTTP,
                 pid=os.getpid(),
@@ -493,6 +495,18 @@ def record_weight_peer(pid: int) -> None:
 
 def get_out_dir() -> str | None:
     return _STATE.out_dir if _STATE else None
+
+
+def replace_cuda_jit_spec(sid: str, token: str) -> None:
+    state = _STATE
+    if state is not None:
+        prefix = f"cuda_jit:v1:{sid}:"
+        with state.lock:
+            state.kernels = {k for k in state.kernels if not k.startswith(prefix)}
+            state.kernels.add("cuda_jit:inventory:complete")
+            state.kernels.add(token)
+            if state.sealed:
+                state.flush()
 
 
 def coverage_lost() -> bool:

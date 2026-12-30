@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal
 
 import msgspec
 from sglang_live_update import recorder
@@ -51,6 +53,11 @@ class Admission:
     def closed(self):
         manager = self.tokenizer.live_update_manager
         return self.writer is not None or (manager is not None and manager.is_unhealthy)
+
+    async def wait_for_warmup(self):
+        # Streaming responses can finish before their ASGI cleanup has run.
+        while self.active or self.tokenizer.rid_to_state:
+            await asyncio.sleep(0.01)
 
     def _done(self, task):
         self.writer = None
@@ -324,7 +331,7 @@ class HttpWorkerSupervisor:
         return records
 
     async def _warm(self, config=None):
-        from sglang.srt.managers.io_struct import GenerateReqInput, SetInternalStateReq
+        from sglang.srt.managers.io_struct import SetInternalStateReq
         from sglang.srt.managers.load_snapshot import PushedToRanks
 
         if (sent := getattr(self.tm, "pushed_to_ranks", None)) is not None:
@@ -348,21 +355,34 @@ class HttpWorkerSupervisor:
             ):
                 raise RuntimeError("Replacement did not restore scheduler settings")
 
-        if self.tm.is_generation and not self.tm.server_args.skip_server_warmup:
-            req = GenerateReqInput(
-                input_ids=[10, 11, 12],
-                sampling_params={"max_new_tokens": 2, "temperature": 0},
-            )
-            try:
-                async for _ in self.tm.generate_request(req):
-                    pass
-            finally:
-                self.tm.rid_to_state.pop(req.rid, None)
-            # The synchronous scheduler may retire the last request one step after its reply.
-            if not (
-                await self.tm.flush_cache(timeout_s=self.deadline - time.monotonic())
-            ).success:
-                raise RuntimeError("Worker warmup flush failed")
+        await self._warm_generation(self.deadline)
+
+    async def _warm_generation(self, deadline):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        if not self.tm.is_generation or self.tm.server_args.skip_server_warmup:
+            return
+        start = time.monotonic()
+        # Exercise prompt and output scoring before the stage recorder is sealed.
+        req = GenerateReqInput(
+            input_ids=[10, 11, 12],
+            sampling_params={"max_new_tokens": 2, "temperature": 0},
+            return_logprob=True,
+            logprob_start_len=0,
+        )
+        try:
+            async for _ in self.tm.generate_request(req):
+                pass
+        finally:
+            self.tm.rid_to_state.pop(req.rid, None)
+        # The scheduler can retire the last request one step after its reply.
+        if not (
+            await self.tm.flush_cache(timeout_s=deadline - time.monotonic())
+        ).success:
+            raise RuntimeError("Worker warmup flush failed")
+        logging.getLogger(__name__).info(
+            "Live Update scoring warmup completed in %.4f s", time.monotonic() - start
+        )
 
     def warm_restart(self, *, deadline_s, config=None, **kwargs):
         from copy import deepcopy
@@ -512,6 +532,42 @@ def _supervisor(
     return host
 
 
+class _WarmupRequest(msgspec.Struct, forbid_unknown_fields=True):
+    path: Literal["/generate", "/v1/completions", "/v1/chat/completions"]
+    body: dict
+
+
+def _warm_workload(tokenizer, examples):
+    """Use the serving routes before the HTTP recorder is sealed."""
+    import requests
+
+    from sglang.srt.arg_groups.serving_hook import ssl_verify_of
+    from sglang.srt.runtime_context import get_serving
+
+    args = tokenizer.server_args
+    with requests.Session() as session:
+        session.trust_env = False
+        session.verify = ssl_verify_of(args)
+        if key := get_serving().api_key:
+            session.headers["Authorization"] = f"Bearer {key}"
+        for item in examples:
+            body = item.body
+            if item.path != "/generate":
+                body = {"model": tokenizer.served_model_name, **body}
+            response = session.post(
+                args.url() + item.path, json=body, timeout=120, allow_redirects=False
+            )
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"Warmup {item.path} returned HTTP {response.status_code}"
+                )
+            if body.get("stream") and (
+                b"data: [DONE]" not in response.content
+                or b"event: error" in response.content
+            ):
+                raise RuntimeError(f"Incomplete warmup stream from {item.path}")
+
+
 def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.runtime_context import get_exec, get_observability
@@ -546,10 +602,31 @@ def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
     tokenizer.live_update_admission = Admission(tokenizer)
     app.add_middleware(LiveUpdateMiddleware, admission=tokenizer.live_update_admission)
 
+    warm = tokenizer.is_generation and not tokenizer.server_args.skip_server_warmup
+    examples = []
+    if warm and (filename := os.environ.get("LU_WARMUP_FILE")):
+        examples = msgspec.json.decode(
+            Path(filename).read_bytes(), type=list[_WarmupRequest]
+        )
+
     def after_warmup():
         try:
+            if warm:
+                start = time.monotonic()
+                if examples:
+                    _warm_workload(tokenizer, examples)
+                host._on_loop(host._warm_generation(time.monotonic() + 120), 120)
+                logging.getLogger(__name__).info(
+                    "Live Update total warmup time %.4f s", time.monotonic() - start
+                )
             recorder.finish_warmup()
             host.check_workers(120.0)
+            if examples:
+                start = time.monotonic()
+                host._on_loop(tokenizer.live_update_admission.wait_for_warmup(), 120)
+                logging.getLogger(__name__).info(
+                    "Live Update warmup drain %.4f s", time.monotonic() - start
+                )
         except Exception as exc:
             tokenizer.live_update_startup_error = str(exc)
             raise

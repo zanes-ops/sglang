@@ -111,6 +111,37 @@ and cannot reverse arbitrary writes. Changing `cache.setdefault(key, 2)` to use 
 old keys at 2. Undo can leave new keys at 3. Invalidate both sets or restart the owner.
 If the client reports no changes, stop. Undo could revert an earlier trial.
 
+## Warm up the workload you edit
+
+On a development text generation server, Live Update scores a three-token
+prompt and two greedy output tokens before sealing the stage records.
+Replacement workers repeat this short request. It covers input and output
+scoring without enabling sampling penalties or input top-k.
+The server flushes the prefix cache after warmup. The usual
+`--skip-server-warmup` switch also skips these probes.
+
+To cover a branch your own tests use, set `LU_WARMUP_FILE` to a JSON array of
+small example requests. For example, save this as `warmup.json`:
+
+```json
+[
+  {"path": "/v1/completions", "body": {"prompt": "A prime number is", "temperature": 0, "max_tokens": 3}},
+  {"path": "/generate", "body": {"text": "Explain prefix caching.", "sampling_params": {"temperature": 0, "max_new_tokens": 3}, "return_logprob": true}}
+]
+```
+
+```bash
+LU_WARMUP_FILE="$PWD/warmup.json" sglang-dev launch --model-path "$MODEL" --host 127.0.0.1
+```
+
+The server sends the requests in order to its own `/generate`,
+`/v1/completions` or `/v1/chat/completions` endpoints during initial startup.
+It uses the served model for omitted OpenAI model names. Use trusted text inputs
+and small token limits. Custom requests can compile kernels or consume RNG
+state. They run once at launch. Live Update waits for HTTP cleanup, including
+streaming background tasks, before accepting the first edit. A worker restart
+runs only the short scoring probe. Check the plan again after a restart.
+
 ## Stage defaults for new code
 
 Use directories with a stable lifecycle. A new subdirectory inherits the nearest

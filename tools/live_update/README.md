@@ -224,24 +224,52 @@ observation. A nested resource stage re-enables observation.
 
 ## Tune an idle engine
 
-Use the same initialized client with a synchronized checkout. Send configuration and
-source edits separately. For example, start with a 512-token chunk and 16-token pages.
+Submit settings separately from source edits. Run `check` first. Use `apply`
+for Runtime or Model Forward, and `restart` for warm restart. The examples
+assume a fixed 512-token chunk allocation and 16-token pages.
 
 ```bash
+sglang-dev check --config '{"chunked_prefill_size":256}'
 sglang-dev apply --config '{"chunked_prefill_size":256}'
-sglang-dev restart --config '{"context_length":8192,"mem_fraction_static":0.33}'
+sglang-dev check --config '{"max_running_requests":12}'
+sglang-dev restart --config '{"max_running_requests":12}'
+
+# With decode shapes through 16 and prefill shapes through 512 at worker launch
+sglang-dev check --config '{"cuda_graph_max_bs_decode":8}'
+sglang-dev apply --config '{"cuda_graph_max_bs_decode":8}'  # after a Model Forward result
 ```
 
-- `apply` accepts only a positive, page-aligned chunk size within the current worker's
-  fixed allocation. It clears prefix caches and preserves the previous code undo slot.
-- `restart` rebuilds workers from the launch inputs and accumulated settings. The six
-  allowed keys are `disable_overlap_schedule`, `chunked_prefill_size`,
-  `context_length`, `mem_fraction_static`, `page_size` and `mamba_ssm_dtype`.
-  Other keys are rejected. A worker restart retires the code undo slot.
-  Use it to grow past the current chunk allocation. Compatible cached weights stay resident.
-- Read effective values in `/server_info` under `internal_states`. Top-level flags describe
-  startup. Send the previous values to undo tuning. Restart the entire service to reset
-  the session. Use the native `/set_internal_state` for `max_running_requests_cap`.
+The check resolves the proposed launch settings without stopping workers or
+consuming the undo slot. It cannot predict available GPU memory or prove the
+model uses an option. Verify the changed path and the effective settings in
+the worker states under `/server_info`. Top-level flags describe startup.
+
+| Plan | Allowed keys |
+| --- | --- |
+| Runtime when the chunk fits, otherwise warm restart | `chunked_prefill_size` |
+| Warm restart for scheduling and KV memory | `disable_overlap_schedule`, `context_length`, `mem_fraction_static`, `page_size`, `max_running_requests`, `max_total_tokens`, `max_prefill_tokens`, `disable_radix_cache` |
+| Warm restart for attention | `attention_backend` (flashinfer or triton) |
+| Model Forward within the original capture sizes, otherwise warm restart | `cuda_graph_max_bs_decode`, `cuda_graph_max_bs_prefill`, `disable_decode_cuda_graph`, `disable_prefill_cuda_graph` |
+| Warm restart for Mamba state | `mamba_ssm_dtype`, `max_mamba_cache_size`, `mamba_full_memory_ratio`, `mamba_track_interval` |
+
+- A single positive, page-aligned chunk change within the fixed allocation
+  clears prefix caches and keeps the last code undo.
+- For graph settings, use `apply` only after `check` reports Model Forward.
+  This needs a supported text engine and a graph-only request. Each enabled
+  phase must use its original backend and a subset of its launch sizes.
+  Disabling a phase moves it to eager execution. You can re-enable it within
+  the same limits. Larger or mixed changes need an explicit `restart`.
+- Graph updates drain the engine, clear caches and recapture all enabled
+  phases on the same workers. Changing the graphs retires the code undo slot.
+  Repeating the active graph settings returns `noop` and keeps that slot.
+  Reapply old settings to restore the earlier configuration. Check actual
+  graph sizes, the model path and outputs against a fresh launch.
+- `restart` re-resolves accumulated settings, replaces workers and retires
+  the code undo. HTTP and compatible cached weights remain available.
+  Changing Mamba state precision can also change its auto-selected decoder.
+- Other keys or conflicting overrides are rejected. Use the native
+  `/set_internal_state` for `max_running_requests_cap`, a temporary cap within
+  existing capacity. Restart the whole service to reset the session.
 
 ## Weight Cache
 

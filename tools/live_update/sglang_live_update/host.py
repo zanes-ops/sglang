@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
 
@@ -420,12 +421,13 @@ class HttpWorkerSupervisor:
                 args, "live_update.restart", weight_version=version, **updates
             )
             self.handles.server_args = args
-        self.coordinator.warm_restart(
-            deadline=self.deadline,
-            ready=ready,
-            check_alive=self.expected_processes,
-            **kwargs,
-        )
+        with effective.environment() if effective else nullcontext():
+            self.coordinator.warm_restart(
+                deadline=self.deadline,
+                ready=ready,
+                check_alive=self.expected_processes,
+                **kwargs,
+            )
 
     def refresh_daemons(self):
         from sglang.srt.entrypoints.engine import Engine

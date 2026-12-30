@@ -717,6 +717,7 @@ class Resources(_FlagGroupBase):
     # A peer kept this pool alive across a breakable backend's cleanup.
     graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
+    graph_tms_slot: int | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None
@@ -786,6 +787,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Shorten repeated warmups only for the model currently being recaptured.
+        "recapturing_model": None,
         # Only set while capturing the paired DSpark target on Ascend.
         "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;

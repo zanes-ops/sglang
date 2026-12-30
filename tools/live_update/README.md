@@ -115,8 +115,9 @@ If the client reports no changes, stop. Undo could revert an earlier trial.
 
 On the first launch of a development text server, Live Update sends a few
 short, non-streaming greedy requests to observe Chat, batched Completions,
-prefix reuse and scoring. It skips Chat without a template and prefix reuse
-without Radix Cache. The chunking probe uses the configured chunk size plus
+prefix reuse and scoring. Each example generates one token per prompt.
+The batch primes a prefix for the next request. Live Update skips Chat
+without a template and prefix reuse without Radix Cache. The chunking probe uses the configured chunk size plus
 32 tokens only if the prompt fits within 1,024 tokens, the input limit and
 the request budget with 16 tokens to spare.
 

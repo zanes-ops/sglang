@@ -547,7 +547,7 @@ def _default_warmup(tokenizer, template):
     def generate(**body):
         return _WarmupRequest(
             "/generate",
-            dict(sampling_params={"temperature": 0, "max_new_tokens": 2}, **body),
+            dict(sampling_params={"temperature": 0, "max_new_tokens": 1}, **body),
         )
 
     if (
@@ -565,24 +565,28 @@ def _default_warmup(tokenizer, template):
                 ],
                 stream=False,
                 temperature=0,
-                max_tokens=3,
+                max_tokens=1,
                 logprobs=True,
                 top_logprobs=1,
             ),
         )
+    # Prime the reusable prefix in the batch, then request a different suffix.
+    prefix = (
+        ""
+        if get_memory().disable_radix_cache
+        else "A shared prefix for a cache test. " * 12
+    )
     yield _WarmupRequest(
         "/v1/completions",
         dict(
-            prompt=["The capital of France is", "1+2="],
+            prompt=[prefix + "The capital of France is", "1+2="],
             temperature=0,
-            max_tokens=3,
+            max_tokens=1,
             logprobs=1,
         ),
     )
-    if not get_memory().disable_radix_cache:
-        prefix = "A shared prefix for a cache test. " * 12
-        for suffix in ("A", "B"):
-            yield generate(text=prefix + suffix)
+    if prefix:
+        yield generate(text=prefix + "The capital of Italy is")
     chunk = get_schedule().chunked_prefill_size or 0
     # max_req_len accounts for both model context and available KV capacity.
     limit = min(1024, tokenizer.max_req_len - 16, tokenizer.max_req_input_len)

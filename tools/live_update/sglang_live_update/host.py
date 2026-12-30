@@ -566,8 +566,6 @@ def _default_warmup(tokenizer, template):
                 stream=False,
                 temperature=0,
                 max_tokens=1,
-                logprobs=True,
-                top_logprobs=1,
             ),
         )
     # Prime the reusable prefix in the batch, then request a different suffix.
@@ -582,7 +580,6 @@ def _default_warmup(tokenizer, template):
             prompt=[prefix + "The capital of France is", "1+2="],
             temperature=0,
             max_tokens=1,
-            logprobs=1,
         ),
     )
     if prefix:

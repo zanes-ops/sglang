@@ -537,7 +537,66 @@ class _WarmupRequest(msgspec.Struct, forbid_unknown_fields=True):
     body: dict
 
 
-def _warm_workload(tokenizer, examples):
+def _default_warmup(tokenizer, template):
+    """Small deterministic requests, only on a private text generation server."""
+    from sglang.srt.runtime_context import get_memory, get_schedule
+
+    if tokenizer.tokenizer is None or tokenizer.model_config.is_multimodal:
+        return
+
+    def generate(**body):
+        return _WarmupRequest(
+            "/generate",
+            dict(sampling_params={"temperature": 0, "max_new_tokens": 2}, **body),
+        )
+
+    if (
+        template.chat_template_name
+        or template.python_chat_template
+        or template._resolve_hf_chat_template(tokenizer)
+    ):
+        yield _WarmupRequest(
+            "/v1/chat/completions",
+            dict(
+                messages=[
+                    {"role": "user", "content": "What is 3 plus 4?"},
+                    {"role": "assistant", "content": "7."},
+                    {"role": "user", "content": "And 4 plus 6?"},
+                ],
+                stream=False,
+                temperature=0,
+                max_tokens=3,
+                logprobs=True,
+                top_logprobs=1,
+            ),
+        )
+    yield _WarmupRequest(
+        "/v1/completions",
+        dict(
+            prompt=["The capital of France is", "1+2="],
+            temperature=0,
+            max_tokens=3,
+            logprobs=1,
+        ),
+    )
+    if not get_memory().disable_radix_cache:
+        prefix = "A shared prefix for a cache test. " * 12
+        for suffix in ("A", "B"):
+            yield generate(text=prefix + suffix)
+    chunk = get_schedule().chunked_prefill_size or 0
+    # max_req_len accounts for both model context and available KV capacity.
+    limit = min(1024, tokenizer.max_req_len - 16, tokenizer.max_req_input_len)
+    if chunk > 0 and chunk + 32 <= limit:
+        yield generate(input_ids=[42] * (chunk + 32))
+    yield generate(
+        text="Explain what a decoder stores in a prefix tree in one sentence.",
+        return_logprob=True,
+        logprob_start_len=0,
+        token_ids_logprob=[42, 43],
+    )
+
+
+def _warm_workload(tokenizer, examples, *, optional=False):
     """Use the serving routes before the HTTP recorder is sealed."""
     import requests
 
@@ -545,6 +604,8 @@ def _warm_workload(tokenizer, examples):
     from sglang.srt.runtime_context import get_serving
 
     args = tokenizer.server_args
+    logger = logging.getLogger(__name__)
+    deadline = time.monotonic() + 5
     with requests.Session() as session:
         session.trust_env = False
         session.verify = ssl_verify_of(args)
@@ -554,13 +615,32 @@ def _warm_workload(tokenizer, examples):
             body = item.body
             if item.path != "/generate":
                 body = {"model": tokenizer.served_model_name, **body}
-            response = session.post(
-                args.url() + item.path, json=body, timeout=120, allow_redirects=False
-            )
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"Warmup {item.path} returned HTTP {response.status_code}"
+            start = time.monotonic()
+            timeout = deadline - start if optional else 120
+            if timeout <= 0:
+                logger.warning("Skipping remaining Live Update probes after 5 s")
+                break
+            try:
+                response = session.post(
+                    args.url() + item.path,
+                    json=body,
+                    timeout=timeout,
+                    allow_redirects=False,
                 )
+                if response.status_code != 200:
+                    raise RuntimeError(
+                        f"Warmup {item.path} returned HTTP {response.status_code}"
+                    )
+            except (requests.RequestException, RuntimeError) as exc:
+                if not optional:
+                    raise
+                logger.warning("Live Update skipped %s probe: %s", item.path, exc)
+                continue
+            logger.info(
+                "Live Update probe %s completed in %.4f s",
+                item.path,
+                time.monotonic() - start,
+            )
             if body.get("stream") and (
                 b"data: [DONE]" not in response.content
                 or b"event: error" in response.content
@@ -603,25 +683,31 @@ def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
     app.add_middleware(LiveUpdateMiddleware, admission=tokenizer.live_update_admission)
 
     warm = tokenizer.is_generation and not tokenizer.server_args.skip_server_warmup
-    examples = []
+    examples = None
     if warm and (filename := os.environ.get("LU_WARMUP_FILE")):
         examples = msgspec.json.decode(
             Path(filename).read_bytes(), type=list[_WarmupRequest]
         )
 
     def after_warmup():
+        probes = []
         try:
             if warm:
                 start = time.monotonic()
-                if examples:
-                    _warm_workload(tokenizer, examples)
+                probes = (
+                    examples
+                    if examples is not None
+                    else list(_default_warmup(tokenizer, workers["template"]))
+                )
+                if probes:
+                    _warm_workload(tokenizer, probes, optional=examples is None)
                 host._on_loop(host._warm_generation(time.monotonic() + 120), 120)
                 logging.getLogger(__name__).info(
                     "Live Update total warmup time %.4f s", time.monotonic() - start
                 )
             recorder.finish_warmup()
             host.check_workers(120.0)
-            if examples:
+            if probes:
                 start = time.monotonic()
                 host._on_loop(tokenizer.live_update_admission.wait_for_warmup(), 120)
                 logging.getLogger(__name__).info(

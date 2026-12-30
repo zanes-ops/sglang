@@ -113,15 +113,24 @@ If the client reports no changes, stop. Undo could revert an earlier trial.
 
 ## Warm up the workload you edit
 
-On a development text generation server, Live Update scores a three-token
-prompt and two greedy output tokens before sealing the stage records.
-Replacement workers repeat this short request. It covers input and output
-scoring without enabling sampling penalties or input top-k.
-The server flushes the prefix cache after warmup. The usual
-`--skip-server-warmup` switch also skips these probes.
+On the first launch of a development text server, Live Update sends a few
+short, non-streaming greedy requests to observe Chat, batched Completions,
+prefix reuse and scoring. It skips Chat without a template and prefix reuse
+without Radix Cache. The chunking probe uses the configured chunk size plus
+32 tokens only if the prompt fits within 1,024 tokens, the input limit and
+the request budget with 16 tokens to spare.
 
-To cover a branch your own tests use, set `LU_WARMUP_FILE` to a JSON array of
-small example requests. For example, save this as `warmup.json`:
+The built-in HTTP examples are optional. A failed request logs a warning.
+They share a five-second request budget. In-flight cleanup can take longer.
+A short greedy check scores three input and two output tokens, then flushes
+the prefix cache. This check and worker validation must succeed before edits
+are accepted. Replacement workers repeat only the short check.
+`--skip-server-warmup` skips all these requests.
+
+Set `LU_WARMUP_FILE` to a JSON file to replace the built-in HTTP examples
+with small requests from your own tests. Use `[]` for the short check alone.
+A failed custom request stops Live Update startup so a broken test is visible.
+For example, save this as `warmup.json`.
 
 ```json
 [

@@ -113,13 +113,23 @@ If the client reports no changes, stop. Undo could revert an earlier trial.
 
 ## Stage defaults for new code
 
-Choose a directory that matches **when the engine uses the code**. Warmup can
-miss existing functions on branches it never runs. The same lookup applies to
-existing functions, new helpers and functions in new files.
+Use directories with a stable lifecycle. A new subdirectory inherits the nearest
+mapped parent. If a change introduces initialization, registration, persistent
+state or weight generation into a request or forward path, restart the owner
+and explicitly refresh any incompatible weights. Test session edits with no
+sessions that need to survive the update.
 
-1. Use the function's recorded stages if available.
-2. Look up an exact file in [`STAGE_DEFAULTS`](sglang_live_update/contracts.py).
-3. Walk up to the nearest mapped directory.
+For ordinary functions in loaded modules, structural and binding checks still apply.
+
+1. Use recorded execution stages when available.
+2. Treat unobserved initialization and loading names such as `_init_*`, `create_*`
+   and `weight_loader*` as startup work. A request helper with such a name can
+   need a restart if warmup missed it.
+3. Check the exact file in [`STAGE_DEFAULTS`](sglang_live_update/contracts.py),
+   then walk up to the nearest mapped directory. In the quantization subtree,
+   forward and supported apply methods are eligible for forward updates.
+4. For startup work or a missing default, restart workers when only workers or
+   the detokenizer loaded the module. Restart the service if HTTP loaded it too.
 
 Edit `tools/live_update/sglang_live_update/contracts.py` **before starting the server**.
 Rebuild and reinstall if using a wheel.
@@ -149,8 +159,9 @@ import-time registration and unmapped new modules may require a restart.
 A directory rule cannot refresh weights or reset persistent state.
 
 In the check API, `inferred_stage` is a default and `stages` holds observations.
-Each process watches an unobserved installed function until its first Python
-entry or removal. This can inform the **next** edit. CUDA Graph replay may
+After warmup, ordinary requests do not record previously unseen functions
+automatically. A successful swap can arm a local probe for an installed function
+until its first Python entry or removal. The result can inform the **next** edit. CUDA Graph replay may
 skip the Python call, and one call cannot establish every possible use.
 
 ## Inspecting a dormant branch

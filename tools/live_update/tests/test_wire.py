@@ -2,17 +2,17 @@
 
 import unittest
 
-from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
-from sglang.srt.live_update.manager import LiveUpdateStatus
-from sglang_live_update.schema import (
-    FunctionPlan,
+from sglang_live_update.messages.manager import (
     LiveUpdateReply,
-    Plan,
     PreparedUpdate,
     RankStep,
     RankStepReply,
-    StageRecord,
 )
+from sglang_live_update.messages.plan import FunctionPlan, Plan
+from sglang_live_update.messages.recorder import StageRecord
+
+from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
+from sglang.srt.live_update.manager import LiveUpdateStatus
 
 
 class TestWire(unittest.TestCase):

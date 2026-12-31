@@ -7,9 +7,9 @@ from contextlib import nullcontext
 from typing import Annotated, Literal
 
 import msgspec
-from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
+from sglang_live_update.messages.plan import Plan
 
-from sglang_live_update.schema import Plan
+from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
 
 _GRAPH_KEYS = {
     "cuda_graph_max_bs_decode",

@@ -9,8 +9,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["msgspec", "requests"]
 
-[tool.setuptools]
-packages = ["sglang_live_update"]
+[tool.setuptools.packages.find]
+include = ["sglang_live_update", "sglang_live_update.*"]
+namespaces = false
 
 [project.scripts]
 sglang-dev = "sglang_live_update.__main__:main"

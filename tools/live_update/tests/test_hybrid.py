@@ -4,12 +4,13 @@ import runpy
 from pathlib import Path
 
 import pytest
+from sglang_live_update import recorder
+from sglang_live_update.messages.plan import FileChange
+from sglang_live_update.plan import plan
+from sglang_live_update.source_tree import SourceTree
+
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import RUNNER, Level, ProcessRole, Stage
-from sglang_live_update import recorder
-from sglang_live_update.plan import plan
-from sglang_live_update.schema import FileChange
-from sglang_live_update.source_tree import SourceTree
 
 HELPER = "srt/layers/long_context.py"
 SOURCE = "def attention(x): return x + 1\n"

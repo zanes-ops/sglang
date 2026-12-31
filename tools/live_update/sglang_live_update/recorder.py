@@ -15,6 +15,13 @@ from pathlib import Path
 from types import CodeType, FrameType
 
 import msgspec
+from sglang_live_update.messages.recorder import (
+    StageRecord,
+)
+from sglang_live_update.messages.recorder import (
+    has_complete_coverage as has_complete_coverage,
+)
+
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import (
     FORWARD_MARKER,
@@ -23,13 +30,6 @@ from sglang.srt.live_update.lifecycle import (
     STAGE_MARKERS,
     ProcessRole,
     Stage,
-)
-
-from sglang_live_update.schema import (
-    StageRecord,
-)
-from sglang_live_update.schema import (
-    has_complete_coverage as has_complete_coverage,
 )
 
 _SCOPES: contextvars.ContextVar[tuple[Stage, ...]] = contextvars.ContextVar(

@@ -13,10 +13,6 @@ from collections import defaultdict
 from collections.abc import Sequence
 
 import msgspec
-from sglang.srt.live_update.lifecycle import STAGE_LEVEL as STAGE_LEVEL
-from sglang.srt.live_update.lifecycle import STAGE_MARKERS, ProcessRole, Stage
-from sglang.srt.live_update.lifecycle import Level as Level
-
 from sglang_live_update import package_root
 from sglang_live_update.contracts import (
     DEVELOPMENT_PREFIXES,
@@ -31,9 +27,10 @@ from sglang_live_update.contracts import (
 from sglang_live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
 from sglang_live_update.differ import diff_source
 from sglang_live_update.kernels import KernelAdapter
-from sglang_live_update.schema import FileChange as FileChange
-from sglang_live_update.schema import FunctionPlan, StageRecord, has_complete_coverage
-from sglang_live_update.schema import Plan as Plan
+from sglang_live_update.messages.plan import FileChange as FileChange
+from sglang_live_update.messages.plan import FunctionPlan
+from sglang_live_update.messages.plan import Plan as Plan
+from sglang_live_update.messages.recorder import StageRecord, has_complete_coverage
 from sglang_live_update.source_tree import (
     InvalidSourcePathError,
     SourceTree,
@@ -41,6 +38,11 @@ from sglang_live_update.source_tree import (
     _module,
     validate_rel_path,
 )
+
+from sglang.srt.live_update.lifecycle import STAGE_LEVEL as STAGE_LEVEL
+from sglang.srt.live_update.lifecycle import STAGE_MARKERS
+from sglang.srt.live_update.lifecycle import Level as Level
+from sglang.srt.live_update.lifecycle import ProcessRole, Stage
 
 RESTARTS = (Level.WARM_RESTART, Level.FULL_RESTART)
 

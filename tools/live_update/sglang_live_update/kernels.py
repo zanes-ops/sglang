@@ -13,10 +13,10 @@ from pathlib import Path
 from types import FunctionType
 
 import msgspec
-from sglang_live_update import differ, swap
-from sglang_live_update.source_tree import SourceTree, _module
 
-from sglang.srt.live_update.kernels import KernelBuild as KernelBuild
+from sglang_live_update import differ, swap
+from sglang_live_update.schema import KernelBuild as KernelBuild
+from sglang_live_update.source_tree import SourceTree, _module
 
 
 class KernelAdapter(ABC):

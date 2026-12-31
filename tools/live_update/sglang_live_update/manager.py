@@ -11,6 +11,13 @@ import uuid
 from typing import Protocol
 
 import msgspec
+from sglang.srt.live_update.lifecycle import ProcessRole
+from sglang.srt.live_update.manager import (
+    EngineState,
+    LiveUpdateReqOutput,
+    LiveUpdateStatus,
+)
+
 from sglang_live_update import config_update, recorder, stages, swap
 from sglang_live_update.capabilities import build_capabilities
 from sglang_live_update.kernels import KernelBuild, validate_kernel_builds
@@ -19,10 +26,15 @@ from sglang_live_update.plan import (
     Level,
     Plan,
     evaluate_apply_policy,
+    undo_covered,
 )
 from sglang_live_update.plan import plan as make_plan
-from sglang_live_update.plan import (
-    undo_covered,
+from sglang_live_update.schema import (
+    LiveUpdateReply,
+    Phase,
+    PreparedUpdate,
+    RankStep,
+    RankStepReply,
 )
 from sglang_live_update.source_tree import (
     InvalidSourcePathError,
@@ -30,18 +42,6 @@ from sglang_live_update.source_tree import (
     StaleTreeError,
     _module,
     validate_rel_path,
-)
-
-from sglang.srt.live_update.lifecycle import ProcessRole
-from sglang.srt.live_update.manager import (
-    EngineState,
-    LiveUpdateReply,
-    LiveUpdateReqOutput,
-    LiveUpdateStatus,
-    Phase,
-    PreparedUpdate,
-    RankStep,
-    RankStepReply,
 )
 
 

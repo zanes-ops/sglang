@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from sglang.srt.live_update.plan import Diagnostic
+from sglang_live_update.schema import Diagnostic
 
 
 def _rule(category, reason, risk, rewrite):

@@ -15,7 +15,6 @@ from pathlib import Path
 from types import CodeType, FrameType
 
 import msgspec
-
 from sglang.srt.environ import envs
 from sglang.srt.live_update.lifecycle import (
     FORWARD_MARKER,
@@ -25,10 +24,11 @@ from sglang.srt.live_update.lifecycle import (
     ProcessRole,
     Stage,
 )
-from sglang.srt.live_update.recorder import (
+
+from sglang_live_update.schema import (
     StageRecord,
 )
-from sglang.srt.live_update.recorder import (
+from sglang_live_update.schema import (
     has_complete_coverage as has_complete_coverage,
 )
 

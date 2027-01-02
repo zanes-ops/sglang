@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-live-update"
-version = "0.1.0"
-description = "Development interfaces for previewing edits to a running SGLang engine"
+version = "0.3.0"
+description = "Development tool for live source updates on an isolated SGLang engine"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["msgspec"]
+dependencies = ["msgspec", "requests"]
+
+[project.scripts]
+sglang-dev = "sglang_live_update.__main__:main"
 
 [tool.setuptools]
 packages = ["sglang_live_update"]

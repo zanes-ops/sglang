@@ -8,7 +8,7 @@ import warnings
 # Isolate before the heavyweight server imports. Resolved config is still
 # checked by run_server, including launches without the explicit CLI flag.
 if __name__ == "__main__" and "--enable-live-update" in sys.argv[1:]:
-    from sglang.srt.live_update import launch_from_copy
+    from sglang_live_update.bootstrap import launch_from_copy
 
     launch_from_copy(sys.argv[1:])
 
@@ -35,7 +35,7 @@ def run_server(server_args, *, launch_argv=None):
     cfg = resolving_view(server_args)
 
     if live_update_enabled_of(cfg):
-        from sglang.srt.live_update import launch_from_copy
+        from sglang_live_update.bootstrap import launch_from_copy
 
         if launch_argv is None:
             raise ValueError(

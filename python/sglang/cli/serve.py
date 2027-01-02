@@ -111,7 +111,7 @@ def _run_llm(request: ServeRequest) -> None:
         return
 
     if "--enable-live-update" in request.argv:
-        from sglang.srt.live_update import launch_from_copy
+        from sglang_live_update.bootstrap import launch_from_copy
 
         launch_from_copy(list(request.argv))
 
